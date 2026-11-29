@@ -29,6 +29,8 @@ mod rules;
 mod index;
 mod vision;
 mod archivers;
+#[cfg(windows)]
+mod dropstage;
 
 #[derive(Serialize)]
 struct Entry {
@@ -1656,6 +1658,22 @@ async fn on_main<R: Send + 'static>(
     blocking(move || rx.recv().map_err(err)).await?
 }
 
+/// Enveloppe le récepteur de dépôt de la fenêtre (éléments temporaires de 7-Zip, WinRAR… gardés pendant le dépôt).
+/// Appelée par la page une fois prête ; renvoie le dossier temporaire de Windows (étiquette « Copier » au survol).
+#[cfg(windows)]
+#[tauri::command]
+async fn drop_guard(window: WebviewWindow) -> Result<serde_json::Value, String> {
+    let wrapped = on_main(&window, dropstage::guard).await?;
+    Ok(serde_json::json!({ "temp": std::env::temp_dir().to_string_lossy(), "wrapped": wrapped }))
+}
+
+/// Chemins à utiliser pour un dépôt : les éléments temporaires mis de côté pendant le dépôt, sinon `None`.
+#[cfg(windows)]
+#[tauri::command]
+fn drop_staged(paths: Vec<String>) -> Option<Vec<String>> {
+    dropstage::resolve(&paths)
+}
+
 #[cfg(windows)]
 #[tauri::command]
 async fn shell_menu(window: WebviewWindow, paths: Vec<String>) -> Result<(), String> {
@@ -2790,6 +2808,8 @@ pub fn run() {
                 }));
             }
             std::thread::spawn(|| archive::cleanup_temp(std::time::Duration::from_secs(24 * 3600)));
+            #[cfg(windows)]
+            std::thread::spawn(|| dropstage::cleanup(std::time::Duration::from_secs(24 * 3600)));
             start_main_thread_watchdog(app.handle().clone());
             let background = std::env::args().any(|a| a == "--background");
             BACKGROUND_ON.store(background || background_registered(), std::sync::atomic::Ordering::Relaxed);
@@ -2959,6 +2979,8 @@ pub fn run() {
             clipboard_get,
             clipboard_clear,
             start_drag,
+            drop_guard,
+            drop_staged,
             raise_window,
             key_state,
             has_preview_handler,

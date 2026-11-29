@@ -2017,6 +2017,10 @@ let chipOver = null;
 
 const raiseWindow = (label, activate = false) => invoke('raise_window', { label, activate }).catch(() => {});
 
+/** Dossier temporaire de Windows (drop_guard) : 7-Zip, WinRAR… y extraient ce qu'on glisse depuis eux. */
+let winTemp = '';
+const fromWindowsTemp = (paths) => !!winTemp && paths.length > 0 && paths.every((p) => p.toLowerCase().startsWith(winTemp));
+
 /** Étiquette près du curseur : « Déplacer vers … » / « Copier vers … ». */
 function showDropHint(x, y, dest, name) {
   if (!dest || !dragPaths.length) { dropHint.hidden = true; return; }
@@ -2029,7 +2033,7 @@ function showDropHint(x, y, dest, name) {
     return;
   }
   const drive = (p) => p.slice(0, 2).toLowerCase();
-  const move = dragPaths.every((p) => drive(p) === drive(dest));
+  const move = !fromWindowsTemp(dragPaths) && dragPaths.every((p) => drive(p) === drive(dest));
   const same = move && dragPaths.every((p) => samePath(parentOf(p) || '', dest));
   dropHint.innerHTML = same
     ? '<span>Déjà dans ce dossier</span>'
@@ -2264,6 +2268,8 @@ function openCopyHistory() {
 
 function featuresInit() {
   invoke('explorer_guard', { on: prefs.guardExplorer }).catch(() => {});
+  // Dépôts depuis 7-Zip, WinRAR… : leurs fichiers temporaires sont gardés pendant le dépôt (dropstage.rs)
+  invoke('drop_guard').then((r) => { winTemp = String(r?.temp || '').toLowerCase(); }).catch(() => {});
   els.search.placeholder = 'Rechercher… (type:image note:4 p:prompt)';
   $('btn-options').insertAdjacentHTML('beforebegin', '<button class="nav-item update-btn" id="update-btn" hidden></button>');
   $('btn-options').insertAdjacentHTML('beforebegin', '<button class="nav-item" id="copy-history-btn" type="button">Historique des transferts</button>');

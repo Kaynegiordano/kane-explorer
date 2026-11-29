@@ -1956,15 +1956,20 @@ async function dropInto(paths, dest) {
   if (dest === SHELF_ZONE) return shelfDropped(paths);
   if (dest === TRASH) return trashDropped(paths); // déposé sur la Corbeille : envoyé à la Corbeille (trash.js)
   if (tab.virtual && dest.toLowerCase().startsWith(tab.virtual.archive.toLowerCase())) { blockedVirtual(); return; }
+  // Éléments temporaires d'un autre logiciel (7-Zip, WinRAR…), effacés par lui juste après le dépôt :
+  // Kane les a gardés pendant le dépôt (dropstage.rs). Ils sont déplacés depuis cette copie, et comptés comme copiés.
+  const staged = await invoke('drop_staged', { paths }).catch(() => null);
+  if (staged) paths = staged;
   const mods = await invoke('key_state').catch(() => ({ ctrl: false, shift: false }));
   const drive = (p) => p.slice(0, 2).toLowerCase();
-  const move = mods.ctrl ? false : mods.shift ? true : paths.every((p) => drive(p) === drive(dest));
+  const move = staged ? true : mods.ctrl ? false : mods.shift ? true : paths.every((p) => drive(p) === drive(dest));
+  const moved = move && !staged;
   const todo = paths.filter((p) => !samePath(p, dest) && !(move && samePath(parentOf(p) || '', dest)));
   if (!todo.length) return;
   try {
     const created = await pasteWithPrompt(todo, dest, move);
-    toast(pastedText(created, move ? 'déplacé' : 'copié', ` vers « ${basename(dest) || dest} »`));
-    recordPaste(todo, created, move, move ? 'Déplacement' : 'Copie');
+    toast(pastedText(created, moved ? 'déplacé' : 'copié', ` vers « ${basename(dest) || dest} »`));
+    recordPaste(todo, created, moved, moved ? 'Déplacement' : 'Copie');
     if (samePath(dest, tab.path)) tab.selected = new Set(created);
   } catch (e) { toast(cleanError(e), 'error'); }
   await refresh();

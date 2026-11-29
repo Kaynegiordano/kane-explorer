@@ -19,7 +19,7 @@ const DROPEFFECT_MOVE: u32 = 2;
 const DROPEFFECT_LINK: u32 = 4;
 const CMIC_MASK_UNICODE: u32 = 0x4000;
 
-fn shell_items(paths: &[String]) -> Result<IShellItemArray> {
+pub(crate) fn shell_items(paths: &[String]) -> Result<IShellItemArray> {
     unsafe {
         let pidls: Vec<*mut ITEMIDLIST> =
             paths.iter().map(|p| ILCreateFromPathW(&HSTRING::from(p.as_str()))).collect();
@@ -502,7 +502,9 @@ pub fn start_drag(hwnd: HWND, paths: &[String]) -> Result<()> {
     use std::sync::{atomic::AtomicBool, atomic::Ordering, Arc};
     let stop = Arc::new(AtomicBool::new(false));
     watch_drag_hover(stop.clone());
+    crate::dropstage::OWN_DRAG.store(true, Ordering::Relaxed);
     let r = start_drag_inner(hwnd, paths);
+    crate::dropstage::OWN_DRAG.store(false, Ordering::Relaxed);
     stop.store(true, Ordering::Relaxed);
     r
 }
