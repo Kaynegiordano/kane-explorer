@@ -5,10 +5,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Demande d'annulation (bouton « Annuler » de la carte de progression).
 pub static CANCEL: AtomicBool = AtomicBool::new(false);
+static COPY_LOCK: Mutex<()> = Mutex::new(());
 
 /// Délai avant d'afficher la progression : les petites copies restent silencieuses.
 const SHOW_AFTER: Duration = Duration::from_millis(450);
@@ -40,6 +42,26 @@ pub struct Outcome {
     pub cancelled: bool,
     /// Une progression a été affichée : la page doit la refermer.
     pub shown: bool,
+    pub copied: usize,
+    pub files: Vec<String>,
+    pub pending: Vec<(String, String)>,
+    pub pending_count: usize,
+}
+
+impl Outcome {
+    fn completed(&mut self, dst: &Path) {
+        self.copied += 1;
+        if self.files.len() < 100 {
+            self.files.push(dst.to_string_lossy().into_owned());
+        }
+    }
+
+    fn unfinished(&mut self, src: &Path, dst: &Path) {
+        self.pending_count += 1;
+        if self.pending.len() < 500 {
+            self.pending.push((src.to_string_lossy().into_owned(), dst.to_string_lossy().into_owned()));
+        }
+    }
 }
 
 fn volume(p: &Path) -> String {
@@ -145,7 +167,7 @@ fn transfer(src: &Path, dst: &Path, mv: bool, ctx: &mut Ctx) -> Result<(), bool>
         if mv {
             MoveFileWithProgressW(s.as_ptr(), d.as_ptr(), Some(routine), data, MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING)
         } else {
-            CopyFileExW(s.as_ptr(), d.as_ptr(), Some(routine), data, std::ptr::null_mut(), 0x800) // COPY_FILE_COPY_SYMLINK
+            CopyFileExW(s.as_ptr(), d.as_ptr(), Some(routine), data, std::ptr::null_mut(), 0x801) // COPY_FILE_COPY_SYMLINK | COPY_FILE_FAIL_IF_EXISTS
         }
     };
     if ok != 0 {
@@ -159,6 +181,7 @@ fn transfer(src: &Path, dst: &Path, mv: bool, ctx: &mut Ctx) -> Result<(), bool>
 
 /// Exécute les opérations (source, dossier de destination, nom imposé) ; `emit` reçoit l'avancement (au plus toutes les 120 ms, après 450 ms).
 pub fn run(ops: &[(String, String, Option<String>)], mv: bool, emit: &mut dyn FnMut(&Progress)) -> Outcome {
+    let _lock = COPY_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     CANCEL.store(false, Ordering::Relaxed);
     let (mut jobs, mut emptied, mut out) = (Vec::new(), Vec::new(), Outcome::default());
     let mut total = 0u64;
@@ -178,9 +201,11 @@ pub fn run(ops: &[(String, String, Option<String>)], mv: bool, emit: &mut dyn Fn
         emit,
         shown: false,
     };
-    for job in jobs {
+    let mut jobs = jobs.into_iter();
+    for job in jobs.by_ref() {
         if CANCEL.load(Ordering::Relaxed) {
             out.cancelled = true;
+            if let Job::File { src, dst, .. } | Job::Rename { src, dst } = job { out.unfinished(&src, &dst); }
             break;
         }
         match job {
@@ -196,7 +221,8 @@ pub fn run(ops: &[(String, String, Option<String>)], mv: bool, emit: &mut dyn Fn
                 }
                 if let Err(e) = fs::rename(&src, &dst) {
                     out.failed.push(format!("{} : {e}", src.display()));
-                }
+                    out.unfinished(&src, &dst);
+                } else { out.completed(&dst); }
             }
             Job::File { src, dst, size, mv } => {
                 ctx.p.file = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -205,21 +231,29 @@ pub fn run(ops: &[(String, String, Option<String>)], mv: bool, emit: &mut dyn Fn
                 }
                 match transfer(&src, &dst, mv, &mut ctx) {
                     Ok(()) => {
+                        out.completed(&dst);
                         ctx.base += size;
                         ctx.p.files_done += 1;
                         ctx.tick(0, false);
                     }
                     Err(true) => {
                         out.cancelled = true;
+                        out.unfinished(&src, &dst);
                         break;
                     }
                     Err(false) => {
                         let err = std::io::Error::last_os_error();
                         out.failed.push(format!("{} : {err}", src.display()));
+                        out.unfinished(&src, &dst);
                         ctx.base += size; // la barre continue d'avancer
                     }
                 }
             }
+        }
+    }
+    if out.cancelled {
+        for job in jobs {
+            if let Job::File { src, dst, .. } | Job::Rename { src, dst } = job { out.unfinished(&src, &dst); }
         }
     }
     // Dossiers sources vidés par un déplacement (du plus profond au plus haut ; jamais un dossier non vide)
@@ -233,4 +267,35 @@ pub fn run(ops: &[(String, String, Option<String>)], mv: bool, emit: &mut dyn Fn
     }
     out.shown = ctx.shown;
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reprise_preserve_une_destination_devenue_occupee() {
+        let root = std::env::temp_dir().join(format!(
+            "kane-copy-retry-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let dest = root.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let src = root.join("media.txt");
+        let target = dest.join("media.txt");
+        fs::write(&src, "source").unwrap();
+        fs::write(&target, "déjà présent").unwrap();
+        let ops = [(src.to_string_lossy().into_owned(), dest.to_string_lossy().into_owned(), None)];
+        let refused = run(&ops, false, &mut |_| {});
+        assert_eq!(refused.copied, 0);
+        assert_eq!(refused.pending.len(), 1);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "déjà présent");
+        fs::remove_file(&target).unwrap();
+        let copied = run(&ops, false, &mut |_| {});
+        assert_eq!(copied.copied, 1);
+        assert!(copied.pending.is_empty());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "source");
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

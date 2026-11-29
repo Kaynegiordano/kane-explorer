@@ -2229,10 +2229,45 @@ window.__TAURI__.event.listen('copy-issues', (ev) => {
   if (count) toast(`${plural(count, 'élément')} non ${move ? 'déplacé' : 'copié'}${count > 1 ? 's' : ''} : ${failed.map((f) => f.split(' : ').slice(-1)[0]).slice(0, 1).join('')} (${failed.map((f) => basename(f.split(' : ')[0])).join(', ')}${count > failed.length ? '…' : ''})`, 'error');
 });
 
+const COPY_HISTORY = 'kane.copy-history';
+function copyHistory() {
+  try { return JSON.parse(localStorage.getItem(COPY_HISTORY)) || []; }
+  catch { return []; }
+}
+
+window.__TAURI__.event.listen('copy-history', ({ payload }) => {
+  try {
+    const history = [{ ...payload, time: Date.now() }, ...copyHistory()].slice(0, 15);
+    while (history.length > 1 && JSON.stringify(history).length > 900000) history.pop();
+    localStorage.setItem(COPY_HISTORY, JSON.stringify(history));
+  } catch { /* une copie doit rester indépendante de l'historique */ }
+});
+
+function openCopyHistory() {
+  const history = copyHistory();
+  const section = (name, items = []) => items.length ? `<details><summary>${name}</summary><ul>${items.map(item => `<li>${esc(item)}</li>`).join('')}</ul></details>` : '';
+  openModal(`<h2>Historique des transferts</h2><div style="max-height:62vh;overflow:auto">${history.length ? history.map((entry, i) => `
+    <article style="padding:8px 0">
+      <b>${entry.move ? 'Déplacement' : 'Copie'} · ${esc(new Date(entry.time).toLocaleString('fr-FR'))}</b>
+      <div>${esc(entry.dest)} · ${entry.copied || 0} terminé(s)${entry.cancelled ? ' · arrêté' : ''}</div>
+      ${section('Transférés', entry.files)}${section('Ignorés', entry.skipped)}${section('Échecs', entry.failed)}
+      ${!entry.move && entry.pending?.length ? `<button class="btn" data-retry="${i}">Relancer ${entry.pending.length} copie(s) restante(s)</button>` : ''}
+    </article>`).join('') : '<p>Aucun transfert enregistré.</p>'}</div>
+    <div class="foot"><span></span><button class="btn primary" data-r="1">Fermer</button></div>`);
+  for (const button of modalBox.querySelectorAll('[data-retry]')) button.onclick = async () => {
+    const entry = history[Number(button.dataset.retry)];
+    button.disabled = true;
+    try { await invoke('copy_retry', { pairs: entry.pending, dest: entry.dest }); if (modalBox.contains(button)) openCopyHistory(); }
+    catch (error) { button.disabled = false; toast(cleanError(error), 'error'); }
+  };
+}
+
 function featuresInit() {
   invoke('explorer_guard', { on: prefs.guardExplorer }).catch(() => {});
   els.search.placeholder = 'Rechercher… (type:image note:4 p:prompt)';
   $('btn-options').insertAdjacentHTML('beforebegin', '<button class="nav-item update-btn" id="update-btn" hidden></button>');
+  $('btn-options').insertAdjacentHTML('beforebegin', '<button class="nav-item" id="copy-history-btn" type="button">Historique des transferts</button>');
+  $('copy-history-btn').onclick = openCopyHistory;
   $('update-btn').onclick = () => installUpdate(); // (sans l'évènement en argument : il passait pour « sans confirmation »)
   // Vérification discrète des mises à jour (fenêtre principale, puis toutes les 6 h)
   if (isMainWindow) {

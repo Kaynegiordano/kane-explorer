@@ -700,8 +700,9 @@ async fn paste(window: WebviewWindow, paths: Vec<String>, dest: String, cut: boo
     }
     let decisions = decisions.unwrap_or_default();
     // Plan : chaque élément avec la décision prise pour lui (nom libre, remplacement, ignoré, fusion de dossiers)
-    let (ops, merged, replaced, tops) = {
+    let (ops, merged, replaced, tops, skipped) = {
         let (mut ops, mut merged, mut reserved, mut replaced, mut tops) = (Vec::new(), Vec::new(), std::collections::HashSet::new(), Vec::new(), Vec::new());
+        let mut skipped = Vec::new();
         for p in &todo {
             let src = PathBuf::from(p);
             if !cut && same(&src) {
@@ -714,15 +715,19 @@ async fn paste(window: WebviewWindow, paths: Vec<String>, dest: String, cut: boo
                 Some("both") => Act::Both,
                 _ => Act::Skip, // sans décision : on ne touche à rien
             };
-            let m0 = merged.len();
+            let (m0, o0) = (merged.len(), ops.len());
             plan_paste(&src, &dest_path, act, &mut reserved, &mut ops, &mut merged, &mut replaced);
+            if ops.len() == o0 && skipped.len() < 100 {
+                skipped.push(p.clone());
+            }
             if merged.get(m0) == Some(&src) {
                 tops.push(dest_path.join(src.file_name().unwrap_or_default())); // dossier fusionné : il reçoit des éléments
             }
         }
-        (ops, merged, replaced, tops)
+        (ops, merged, replaced, tops, skipped)
     };
     if ops.is_empty() {
+        let _ = window.emit("copy-history", serde_json::json!({ "move": cut, "dest": dest, "skipped": skipped, "copied": 0 }));
         return Ok(PasteOut::default());
     }
     let finals: Vec<(String, PathBuf, bool)> = ops
@@ -760,6 +765,7 @@ async fn paste(window: WebviewWindow, paths: Vec<String>, dest: String, cut: boo
             let first: Vec<&String> = out.failed.iter().take(4).collect();
             let _ = app.emit_to(label.as_str(), "copy-issues", serde_json::json!({ "failed": first, "count": out.failed.len(), "cancelled": out.cancelled, "move": cut }));
         }
+        emit_copy_history(&app, &label, &dest, cut, &skipped, &out);
         out
     })
     .await?;
@@ -789,6 +795,48 @@ async fn paste(window: WebviewWindow, paths: Vec<String>, dest: String, cut: boo
         return Err("Opération annulée".into());
     }
     Ok(out)
+}
+
+#[cfg(windows)]
+fn emit_copy_history(app: &tauri::AppHandle, label: &str, dest: &str, cut: bool, skipped: &[String], out: &copyeng::Outcome) {
+    let _ = app.emit_to(label, "copy-history", serde_json::json!({
+        "move": cut, "dest": dest, "copied": out.copied, "files": out.files,
+        "failed": out.failed.iter().take(100).collect::<Vec<_>>(), "failedCount": out.failed.len(),
+        "pending": out.pending, "pendingCount": out.pending_count, "cancelled": out.cancelled, "skipped": skipped,
+    }));
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn copy_retry(window: WebviewWindow, pairs: Vec<(String, String)>, dest: String) -> Result<(), String> {
+    if pairs.len() > 500 || !Path::new(&dest).is_absolute() {
+        return Err("Liste de reprise invalide.".into());
+    }
+    let (app, label) = (window.app_handle().clone(), window.label().to_string());
+    blocking(move || {
+        let mut ops = Vec::new();
+        let mut skipped = Vec::new();
+        for (src, target) in pairs {
+            let f = Path::new(&src);
+            let t = Path::new(&target);
+            let (Some(parent), Some(name)) = (t.parent(), t.file_name()) else { continue };
+            if !f.is_absolute() || !is_inside(t, Path::new(&dest)) || t.exists() || f.is_dir() {
+                skipped.push(src);
+                continue;
+            }
+            ops.push((src, parent.to_string_lossy().into_owned(), Some(name.to_string_lossy().into_owned())));
+        }
+        let result = copyeng::run(&ops, false, &mut |p| {
+            let _ = app.emit_to(label.as_str(), "copy-progress", serde_json::json!({
+                "phase": "run", "move": false, "total": p.total, "done": p.done, "file": p.file,
+                "filesDone": p.files_done, "filesTotal": p.files_total, "bps": p.bps,
+            }));
+        });
+        if result.shown {
+            let _ = app.emit_to(label.as_str(), "copy-progress", serde_json::json!({ "phase": "done" }));
+        }
+        emit_copy_history(&app, &label, &dest, false, &skipped, &result);
+    }).await
 }
 
 /// Annule un déplacement : chaque élément (chemin actuel, chemin d'origine) retourne exactement à sa place et sous son nom,
@@ -2902,6 +2950,7 @@ pub fn run() {
             paste,
             paste_conflicts,
             copy_cancel,
+            copy_retry,
             watch_dir,
             shell_menu,
             properties,
