@@ -1,6 +1,6 @@
 [package]
 name = "kane-explorer"
-version = "1.27.1"
+version = "1.28.0"
 description = "Kane Explorer - un explorateur de fichiers simple, léger et rapide"
 edition = "2021"
 
@@ -44,6 +44,8 @@ windows = { version = "0.62", features = [
   "Win32_Graphics_Gdi",
   "Win32_Graphics_Imaging",
   "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_NetManagement",
+  "Win32_NetworkManagement_WNet",
   "Win32_NetworkManagement_Ndis",
   "Win32_Networking_WinHttp",
   "Win32_Networking_WinSock",

@@ -17,6 +17,10 @@ const { listen: rawListen } = window.__TAURI__.event;
 const listen = (event, handler) => kaneRetry(() => rawListen(event, handler));
 const HOME = '::home';
 const TRASH = '::trash'; // la Corbeille, affichée par Kane (trash.js, 1.23.0)
+const NETWORK = '::network'; // Réseau : ordinateurs du réseau, puis leurs dossiers partagés (network.js, 1.27.0)
+/** « \\NAS » : racine d'un ordinateur du réseau (ses dossiers partagés, lus par network.js). */
+const isServerRoot = (p) => /^\\\\[^\\]+\\?$/.test(p || '');
+const isNetPlace = (p) => p === NETWORK || isServerRoot(p);
 
 // Dimensions de l'affichage virtualisé (doivent correspondre au CSS)
 let ROW_H = 34; // 28 en densité compacte (voir applyLook)
@@ -252,6 +256,9 @@ document.body.insertAdjacentHTML('afterbegin', `
 const ICON_FOLDER = '<svg class="ficon" viewBox="0 0 48 48"><use href="#i-folder"/></svg>';
 const ICON_DRIVE = '<svg class="ficon" viewBox="0 0 48 48"><use href="#i-drive"/></svg>';
 const ICON_HOME = '<svg class="ficon" viewBox="0 0 48 48"><use href="#i-home"/></svg>';
+// Réseau (1.27.0) : ordinateur, lecteur réseau (disque + câble)
+const ICON_NETWORK = '<svg class="ficon" viewBox="0 0 48 48"><rect x="6" y="8" width="36" height="24" rx="3" fill="#3B82F6"/><rect x="9" y="11" width="30" height="18" rx="1.5" fill="#BFDBFE"/><path d="M24 32v6M14 40h20" stroke="#64748B" stroke-width="3" stroke-linecap="round"/></svg>';
+const ICON_NETDRIVE = '<svg class="ficon" viewBox="0 0 48 48"><use href="#i-drive"/><path d="M24 36v6M16 44h16" stroke="#3B82F6" stroke-width="3" stroke-linecap="round"/></svg>';
 
 function fileIcon(e) {
   if (e.is_dir) return ICON_FOLDER;
@@ -284,6 +291,10 @@ async function navigateLoad(path, id, { push, t, select }) {
   if (path === TRASH) {
     try { entries = prepare(await invoke('trash_list')); }
     catch (e) { if (t === tab) toast(cleanError(e), 'error'); return false; }
+  } else if (isNetPlace(path)) {
+    // Réseau / ordinateur du réseau (network.js) : identifiants demandés au besoin, puis nouvel essai
+    try { entries = prepare(await netList(path, t === tab)); }
+    catch (e) { if (t === tab) netError(e, path); return false; }
   } else if (path !== HOME) {
     try { entries = prepare(await invoke('list_dir', { path })); }
     catch (e) {
@@ -291,6 +302,11 @@ async function navigateLoad(path, id, { push, t, select }) {
       // parcourt plus les archives : on montre l'archive dans son dossier (le double-clic l'ouvre dans 7-Zip…).
       const arch = splitArchivePath(path);
       if (arch && parentOf(arch.archive)) return navigateLoad(parentOf(arch.archive), id, { push, t, select: arch.archive });
+      // Dossier partagé qui demande des identifiants (1.27.0) : fenêtre de Windows, puis nouvel essai
+      if (t === tab && path.startsWith('\\\\') && !t.netRetry && (await netMaybeLogin(path, e))) {
+        t.netRetry = true;
+        try { return await navigateLoad(path, id, { push, t, select }); } finally { t.netRetry = false; }
+      }
       if (t === tab) toast(cleanError(e), 'error');
       return false;
     }
@@ -303,7 +319,7 @@ async function navigateLoad(path, id, { push, t, select }) {
   }
   noteVisit(path); // dossiers récents de la palette (palette.js)
   if (t.deep?.running) invoke('search_cancel', { job: t.deep.job }).catch(() => {}); // recherche dans les sous-dossiers (search.js)
-  Object.assign(t, { path, entries, virtual, trash: path === TRASH, deep: null, loaded: true, selected: new Set(), anchor: -1, focus: -1, filter: '', scroll: 0 });
+  Object.assign(t, { path, entries, virtual, trash: path === TRASH, net: isNetPlace(path), deep: null, loaded: true, selected: new Set(), anchor: -1, focus: -1, filter: '', scroll: 0 });
   if (t === tab) {
     els.search.value = '';
     watchCurrent();
@@ -334,7 +350,7 @@ async function refresh(force = false) {
   if (t.deep) return deepRefresh(t, force); // résultats d'une recherche dans les sous-dossiers (search.js)
   const id = ++t.loadId;
   let entries;
-  try { entries = prepare(t.trash ? await invoke('trash_list') : t.virtual ? await loadArchive(t.virtual, true) : await invoke('list_dir', { path: t.path })); }
+  try { entries = prepare(t.trash ? await invoke('trash_list') : t.net ? await netList(t.path, false) : t.virtual ? await loadArchive(t.virtual, true) : await invoke('list_dir', { path: t.path })); }
   catch (e) {
     // Onglet restauré dans une archive : le chemin n'est pas un dossier, on le lit comme archive
     const arch = t.virtual ? null : splitArchivePath(t.path);
@@ -364,6 +380,7 @@ async function refresh(force = false) {
 
 function parentOf(p) {
   if (p === HOME) return null;
+  if (isServerRoot(p)) return NETWORK; // \\NAS → Réseau (1.27.0)
   const t = p.replace(/\\+$/, '');
   if (/^[A-Za-z]:$/.test(t)) return HOME;
   const i = t.lastIndexOf('\\');
@@ -406,6 +423,8 @@ function selectPath(p) {
 function tabTitle(t) {
   if (t.path === HOME) return 'Accueil';
   if (t.path === TRASH) return 'Corbeille';
+  if (t.path === NETWORK) return 'Réseau';
+  if (isServerRoot(t.path)) return t.path.replace(/^\\\\|\\$/g, '');
   if (/^[A-Za-z]:\\?$/.test(t.path)) {
     const d = shared.drives.find((d) => samePath(d.path, t.path));
     return d ? driveName(d) : t.path;
@@ -582,7 +601,7 @@ let renaming = false;
 let autoTimer = 0;
 
 function watchCurrent() {
-  invoke('watch_dir', { path: tab.path === HOME || tab.virtual || tab.trash ? null : tab.path }).catch(() => { /* lecteur non surveillable */ });
+  invoke('watch_dir', { path: tab.path === HOME || tab.virtual || tab.trash || tab.net ? null : tab.path }).catch(() => { /* lecteur non surveillable */ });
 }
 
 listen('dir-changed', (ev) => {
@@ -819,8 +838,14 @@ els.content.addEventListener('error', (ev) => {
 }, true);
 
 function driveName(d) {
+  // Lecteur réseau (1.27.0) : « Photos (\\NAS) (Z:) », comme l'Explorateur
+  if (d.remote && !d.label) {
+    const [server, ...rest] = d.remote.replace(/^\\\\/, '').split('\\');
+    return `${rest.join('\\') || server} (\\\\${server}) (${d.letter}:)`;
+  }
   return `${d.label || 'Disque local'} (${d.letter}:)`;
 }
+const driveIcon = (d) => (d.remote ? ICON_NETDRIVE : ICON_DRIVE);
 
 function renderHome() {
   const places = quickPlaces().map((p) =>
@@ -828,11 +853,11 @@ function renderHome() {
   ).join('');
   const drives = shared.drives.map((d) => {
     const used = d.total ? (d.total - d.free) / d.total : 0;
-    return `<button class="card" data-path="${esc(d.path)}">${ICON_DRIVE}<div class="info"><div class="title">${esc(driveName(d))}</div>` +
+    return `<button class="card" data-path="${esc(d.path)}"${d.remote ? ` title="${esc(d.remote)}"` : ''}>${driveIcon(d)}<div class="info"><div class="title">${esc(driveName(d))}</div>` +
       (d.total ? `<div class="bar"><i class="${used > 0.9 ? 'full' : ''}" style="width:${(used * 100).toFixed(1)}%"></i></div>` +
         `<div class="sub">${fmtSize(d.free)} libres sur ${fmtSize(d.total)}</div>` : '') +
       `</div></button>`;
-  }).join('');
+  }).join('') + `<button class="card" data-path="${NETWORK}">${ICON_NETWORK}<div class="info"><div class="title">Réseau</div><div class="sub">PC et NAS du réseau, lecteurs réseau</div></div></button>`;
   els.content.innerHTML = `<div class="home">${homePinnedHtml()}<h2>Accès rapide</h2><div class="cards">${places}</div><h2>Lecteurs</h2><div class="cards">${drives}</div></div>`;
 }
 
@@ -840,6 +865,14 @@ function segments(path) {
   const segs = [{ name: 'Accueil', path: HOME }];
   if (path === HOME) return segs;
   if (path === TRASH) return [...segs, { name: 'Corbeille', path: TRASH }];
+  // Réseau (1.27.0) : Accueil › Réseau › NAS › Photos › …
+  if (path === NETWORK || path.startsWith('\\\\')) {
+    segs.push({ name: 'Réseau', path: NETWORK });
+    const parts = path === NETWORK ? [] : path.slice(2).split('\\').filter(Boolean);
+    let acc = '\\\\';
+    parts.forEach((part, i) => { acc += (i ? '\\' : '') + part; segs.push({ name: part, path: acc }); });
+    return segs;
+  }
   const m = path.match(/^([A-Za-z]:)\\?(.*)$/);
   if (!m) { segs.push({ name: path, path }); return segs; }
   const root = m[1].toUpperCase() + '\\';
@@ -864,6 +897,7 @@ function renderChrome() {
   if (typeof syncSaveBtn === 'function') syncSaveBtn(); // bouton « Enregistrer la recherche » (search.js)
   if (typeof renderDeepBar === 'function') renderDeepBar(); // bandeau « Chercher dans les sous-dossiers » (search.js)
   if (typeof renderTrashBar === 'function') renderTrashBar(); // bandeau de la Corbeille (trash.js)
+  if (typeof renderNetBar === 'function') renderNetBar(); // bandeau du Réseau (network.js)
   if (typeof renderRulesBadge === 'function') renderRulesBadge(); // « ⚡ 2 règles » (rules.js)
   if (typeof paintPaneHeads === 'function') paintPaneHeads(); // en-têtes du double panneau (dual.js)
 
@@ -922,7 +956,8 @@ function renderSidebar() {
   els.places.innerHTML = quickPlaces().map(quickItemHtml).join('');
   els.drives.innerHTML = shared.drives.map((d) => {
     const used = d.total ? (d.total - d.free) / d.total : 0;
-    return `<button class="nav-item" data-path="${esc(d.path)}" title="${d.total ? `${fmtSize(d.free)} libres sur ${fmtSize(d.total)}` : ''}">${ICON_DRIVE}<span>${esc(driveName(d))}</span>` +
+    const tip = [d.remote, d.total ? `${fmtSize(d.free)} libres sur ${fmtSize(d.total)}` : ''].filter(Boolean).join(' · ');
+    return `<button class="nav-item" data-path="${esc(d.path)}" title="${esc(tip)}">${driveIcon(d)}<span>${esc(driveName(d))}</span>` +
       (d.total ? `<span class="mini-bar"><i style="width:${(used * 100).toFixed(1)}%"></i></span>` : '') + '</button>';
   }).join('');
   if (tab) markActive();
@@ -1658,6 +1693,7 @@ function hideMenu() {
 function itemMenu() {
   if (tab.virtual) return virtualItemMenu(selectedEntries());
   if (tab.trash) return trashItemMenu(selectedEntries());
+  if (tab.net && !tab.deep) return netItemMenu(selectedEntries()); // ordinateurs, dossiers partagés (network.js)
   const sel = selectedEntries();
   const one = sel.length === 1 ? sel[0] : null;
   return [
@@ -1701,6 +1737,7 @@ function sortMenu() {
 function blankMenu() {
   if (tab.virtual) return virtualBlankMenu();
   if (tab.trash) return trashBlankMenu();
+  if (tab.net && !tab.deep) return netBlankMenu();
   return [
     { label: 'Nouveau dossier', kbd: 'Ctrl+Maj+N', run: doNewFolder },
     { label: 'Coller', kbd: 'Ctrl+V', run: doPaste },
@@ -2046,8 +2083,11 @@ sidebar.addEventListener('contextmenu', (ev) => {
   const b = ev.target.closest('.nav-item[data-path]');
   if (!b || b.dataset.path === HOME) return;
   const p = b.dataset.path;
+  if (p === NETWORK) { showMenu(ev.clientX, ev.clientY, netBlankMenu()); return; }
   if (ev.shiftKey) { shellMenu([p]); return; }
+  const remote = shared.drives.find((d) => d.remote && samePath(d.path, p));
   showMenu(ev.clientX, ev.clientY, [
+    ...(remote ? [{ label: 'Déconnecter le lecteur réseau', run: () => netDisconnect(remote) }, '-'] : []),
     { label: 'Ouvrir dans un nouvel onglet', run: () => newTab(p, { activate: false }) },
     { label: 'Ouvrir dans le Terminal', run: () => openTerminal(p) },
     { label: 'Propriétés', run: () => showProperties([p]) },

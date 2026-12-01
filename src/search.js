@@ -249,16 +249,19 @@ async function deepSearch(text = tab.filter) {
   const t = tab;
   text = (text || '').trim();
   if (t.path === HOME || t.virtual || !text || parseFilter(text).mode === 'prompt') return;
+  // Réseau (1.27.0) : tous les dossiers partagés de l'ordinateur affiché, ou de tous les ordinateurs du Réseau
+  const roots = t.net ? await netSearchRoots(t) : null;
+  if (roots && !roots.length) { toast('Aucun dossier partagé accessible à parcourir (ouvrez d’abord l’ordinateur pour vous connecter)', 'error'); return; }
   deepStop(t);
   const job = (Math.random() * 0x7fffffff) >>> 0;
-  t.deep = { query: text, job, running: true };
+  t.deep = { query: text, job, running: true, roots };
   t.entries = [];
   t.selected.clear();
   t.anchor = t.focus = -1;
   els.content.scrollTop = 0;
   deepPaint(t, true);
   try {
-    const r = await invoke('search_tree', { job, root: t.path, ...deepQuery(text), hidden: prefs.showHidden, protected: prefs.showProtected, max: DEEP_MAX });
+    const r = await invoke('search_tree', { job, root: t.path, roots, ...deepQuery(text), hidden: prefs.showHidden, protected: prefs.showProtected, max: DEEP_MAX });
     if (t.deep?.job !== job) return;
     deepAdd(t, r.entries);
     Object.assign(t.deep, { running: false, truncated: r.truncated, cancelled: r.cancelled, ms: r.ms, dirs: r.dirs });

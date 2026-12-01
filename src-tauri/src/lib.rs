@@ -30,6 +30,8 @@ mod index;
 mod vision;
 mod archivers;
 #[cfg(windows)]
+mod netplaces;
+#[cfg(windows)]
 mod dropstage;
 
 #[derive(Serialize)]
@@ -62,6 +64,9 @@ struct Drive {
     path: String,
     total: u64,
     free: u64,
+    /// Lecteur réseau : son chemin (\\NAS\Photos), sinon absent (1.27.0)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -379,12 +384,63 @@ async fn drives() -> Vec<Drive> {
             .zip(infos)
             .map(|(path, info)| {
                 let (label, total, free) = info.unwrap_or_default();
-                Drive { letter: path[..1].to_string(), label, path, total, free }
+                #[cfg(windows)]
+                let remote = netplaces::remote_of(&path);
+                #[cfg(not(windows))]
+                let remote = None;
+                Drive { letter: path[..1].to_string(), label, path, total, free, remote }
             })
             .collect()
     })
     .await
     .unwrap_or_default()
+}
+
+/* ---------- Réseau (netplaces.rs, 1.27.0) ---------- */
+
+/// Dossier vu comme un élément de la liste (ordinateur du réseau, dossier partagé).
+fn net_folder(name: String, path: String) -> Entry {
+    Entry { name, path, is_dir: true, size: 0, modified: 0, created: 0, hidden: false, protected: false, attrs: 0x10, display: None }
+}
+
+/// Ordinateurs du réseau (\\NOM), pour l'emplacement « Réseau ».
+#[cfg(windows)]
+#[tauri::command]
+async fn net_computers() -> Result<Vec<Entry>, String> {
+    let list = blocking(netplaces::computers).await??;
+    Ok(list.into_iter().map(|c| net_folder(c.name, c.path)).collect())
+}
+
+/// Dossiers partagés d'un ordinateur (`\\NOM`). Erreur « IDENTIFIANTS » : la page propose de se connecter.
+#[cfg(windows)]
+#[tauri::command]
+async fn net_shares(path: String) -> Result<Vec<Entry>, String> {
+    let server = netplaces::server_of(&path).ok_or("Chemin réseau invalide")?;
+    let names = blocking(move || netplaces::shares(&server).map(|n| (server, n))).await??;
+    let (server, names) = names;
+    Ok(names.into_iter().map(|n| net_folder(n.clone(), format!("\\\\{server}\\{n}"))).collect())
+}
+
+/// Fenêtre d'identifiants de Windows pour un ordinateur du réseau ; false = annulé.
+#[cfg(windows)]
+#[tauri::command]
+async fn net_login(window: WebviewWindow, path: String) -> Result<bool, String> {
+    let server = netplaces::server_of(&path).or_else(|| path.strip_prefix("\\\\").and_then(|r| r.split('\\').next()).map(String::from)).ok_or("Chemin réseau invalide")?;
+    on_main(&window, move |hwnd| netplaces::login(hwnd, &server)).await?
+}
+
+/// « Connecter un lecteur réseau » (fenêtre de Windows), préremplie avec `remote` ; renvoie la lettre choisie (vide : annulé).
+#[cfg(windows)]
+#[tauri::command]
+async fn net_map(window: WebviewWindow, remote: Option<String>) -> Result<Option<String>, String> {
+    on_main(&window, move |hwnd| netplaces::map_dialog(hwnd, remote.as_deref())).await?
+}
+
+/// Déconnecte un lecteur réseau (Z:).
+#[cfg(windows)]
+#[tauri::command]
+async fn net_disconnect(letter: String) -> Result<(), String> {
+    blocking(move || netplaces::disconnect(&letter)).await?
 }
 
 /// Logiciels d'archives installés (7-Zip, WinRAR, NanaZip, PeaZip, Bandizip), 7-Zip d'abord (1.26.0).
@@ -1078,6 +1134,8 @@ fn main_fn_name(type_name: &str) -> String {
         "start_drag" | "start_drag_inner" => "glisser des fichiers vers une autre fenêtre".into(),
         "shell_menu" | "context_menu" => "menu Windows (Plus d'options)".into(),
         "open_with" => "boîte « Ouvrir avec »".into(),
+        "net_login" => "boîte « Identifiants réseau »".into(),
+        "net_map" => "boîte « Connecter un lecteur réseau »".into(),
         "properties" => "Propriétés de Windows".into(),
         "native_preview_show" => "aperçu Windows d'un document (module d'aperçu)".into(),
         f if f.starts_with("clipboard") => format!("presse-papiers ({f})"),
@@ -2251,11 +2309,13 @@ struct SearchDone {
 /// le dernier lot et le bilan avec la réponse. `exts` / `dirs` : filtres « type: » et « ext: » de la barre de recherche.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-async fn search_tree(window: WebviewWindow, job: u32, root: String, words: Vec<String>, exts: Vec<String>, dirs: bool, hidden: bool, protected: bool, max: usize) -> Result<SearchDone, String> {
+async fn search_tree(window: WebviewWindow, job: u32, root: String, roots: Option<Vec<String>>, words: Vec<String>, exts: Vec<String>, dirs: bool, hidden: bool, protected: bool, max: usize) -> Result<SearchDone, String> {
     let (app, label) = (window.app_handle().clone(), window.label().to_string());
+    // Plusieurs dossiers de départ (1.27.0) : tous les dossiers partagés d'un ordinateur du réseau, ou de tout le Réseau
+    let roots: Vec<PathBuf> = roots.filter(|r| !r.is_empty()).unwrap_or_else(|| vec![root]).into_iter().map(PathBuf::from).collect();
     blocking(move || {
         let q = search::Query { words, exts, dirs, hidden, protected, max: max.clamp(1, 50_000) };
-        let (rest, summary) = search::run(job, Path::new(&root), &q, &mut |batch| {
+        let (rest, summary) = search::run(job, &roots, &q, &mut |batch| {
             let entries: Vec<Entry> = batch.iter().map(|h| path_entry(&h.path, &h.meta)).collect();
             let _ = app.emit_to(label.as_str(), "search-hits", serde_json::json!({ "job": job, "entries": entries }));
         });
@@ -2962,6 +3022,11 @@ pub fn run() {
             open_path,
             archivers_list,
             open_in_archiver,
+            net_computers,
+            net_shares,
+            net_login,
+            net_map,
+            net_disconnect,
             reveal_path,
             open_terminal,
             rename_entry,

@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -92,14 +92,15 @@ struct Queue {
     cv: Condvar,
 }
 
-/// Parcourt `root` et envoie les résultats à `emit` par lots (au plus toutes les 150 ms) ; renvoie le dernier lot et le bilan.
-pub fn run(job: u32, root: &Path, q: &Query, emit: &mut dyn FnMut(Vec<Hit>)) -> (Vec<Hit>, Summary) {
+/// Parcourt `roots` (un dossier, ou plusieurs : tous les partages d'un NAS, 1.27.0) et envoie les résultats à `emit`
+/// par lots (au plus toutes les 150 ms) ; renvoie le dernier lot et le bilan.
+pub fn run(job: u32, roots: &[PathBuf], q: &Query, emit: &mut dyn FnMut(Vec<Hit>)) -> (Vec<Hit>, Summary) {
     let started = Instant::now();
     let stop = Arc::new(AtomicBool::new(false));
     if let Ok(mut j) = jobs().lock() {
         j.insert(job, stop.clone());
     }
-    let queue = Queue { todo: Mutex::new((vec![root.to_path_buf()], 0)), cv: Condvar::new() };
+    let queue = Queue { todo: Mutex::new((roots.to_vec(), 0)), cv: Condvar::new() };
     let dirs_read = AtomicUsize::new(0);
     let (tx, rx) = mpsc::channel::<Hit>();
     let mut sum = Summary::default();
@@ -211,25 +212,25 @@ mod tests {
             v
         };
         let mut all = Vec::new();
-        let (rest, sum) = run(1, &root, &q(&["photo"], &[]), &mut |b| all.extend(b));
+        let (rest, sum) = run(1, std::slice::from_ref(&root), &q(&["photo"], &[]), &mut |b| all.extend(b));
         all.extend(rest);
         assert_eq!(sum.total, 4);
         assert_eq!(names(all), vec!["Photo montagne.PNG", "photo nuit.webp", "photo plage.jpg", "photo.jpg"]);
         // Extensions seulement (« type:image » sans mot)
         let mut all = Vec::new();
-        let (rest, _) = run(2, &root, &q(&[], &["png", "webp"]), &mut |b| all.extend(b));
+        let (rest, _) = run(2, std::slice::from_ref(&root), &q(&[], &["png", "webp"]), &mut |b| all.extend(b));
         all.extend(rest);
         assert_eq!(names(all), vec!["Photo montagne.PNG", "photo nuit.webp"]);
         // Accents et dossiers
         let mut dq = q(&["été"], &[]);
         dq.dirs = true;
-        let (rest, _) = run(3, &root, &dq, &mut |_| {});
+        let (rest, _) = run(3, std::slice::from_ref(&root), &dq, &mut |_| {});
         assert_eq!(names(rest), vec!["Vacances été"]);
         // Limite atteinte : arrêt propre
         let mut lq = q(&[], &[]);
         lq.max = 2;
         let mut n = 0;
-        let (rest, sum) = run(4, &root, &lq, &mut |b| n += b.len());
+        let (rest, sum) = run(4, std::slice::from_ref(&root), &lq, &mut |b| n += b.len());
         assert_eq!(n + rest.len(), 2);
         assert!(sum.truncated && !sum.cancelled);
         let _ = fs::remove_dir_all(&root);

@@ -40,6 +40,10 @@
       </div>
       <div class="nav-title">Lecteurs</div>
       <div id="nav-drives"></div>
+      <button class="nav-item" data-path="::network" id="nav-network" title="Réseau : ordinateurs et NAS du réseau, dossiers partagés, lecteurs réseau">
+        <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M12 16v4M8 20h8"/></svg>
+        <span>Réseau</span>
+      </button>
       <button class="nav-item" data-path="::trash" id="nav-trash" title="Corbeille : restaurer, supprimer définitivement, vider. Déposez-y des éléments pour les supprimer.">
         <svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>
         <span>Corbeille</span><span class="count" id="trash-count"></span>
@@ -147,6 +151,7 @@
     <div class="ai-bar" id="ai-bar" hidden></div>
     <div class="deep-bar" id="deep-bar" hidden></div>
     <div class="deep-bar trash-bar" id="trash-bar" hidden></div>
+    <div class="deep-bar trash-bar" id="net-bar" hidden></div>
 
     <div class="workspace">
       <section class="content" id="content" tabindex="0"></section>
@@ -180,6 +185,7 @@
   <script src="undo.js"></script>
   <script src="trash.js"></script>
   <script src="archive.js"></script>
+  <script src="network.js"></script>
   <script src="backup.js"></script>
   <script src="peek.js"></script>
   <script src="studio.js"></script>
