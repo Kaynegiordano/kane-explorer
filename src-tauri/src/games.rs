@@ -49,7 +49,7 @@ pub fn game_name(exe: &str) -> String {
 fn excluded(exe_low: &str) -> bool {
     const NOT_GAMES: &[&str] = &[
         "explorer.exe", "kane-explorer.exe", "brave.exe", "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "vlc.exe",
-        "mpc-hc64.exe", "mpv.exe", "obs64.exe", "steam.exe", "steamwebhelper.exe", "discord.exe", "kanevas.exe", "kaneplay.exe",
+        "mpc-hc64.exe", "mpv.exe", "obs64.exe", "steam.exe", "steamwebhelper.exe", "discord.exe", "kaneapp.exe", "kanevas.exe", "kaneplay.exe",
         "moonlight.exe", "applicationframehost.exe", "searchhost.exe", "startmenuexperiencehost.exe", "lockapp.exe",
         "shellexperiencehost.exe", "textinputhost.exe", "taskmgr.exe", "wallpaper32.exe", "wallpaper64.exe", "lossless scaling.exe",
     ];
