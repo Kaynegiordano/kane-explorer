@@ -88,7 +88,11 @@ shelfZone.addEventListener('pointerdown', (ev) => {
   const it = ev.button === 0 && !ev.target.closest('[data-rm]') && ev.target.closest('.shelf-item');
   if (!all && !it) return;
   const sx = ev.clientX, sy = ev.clientY;
-  const stop = () => { shelfZone.removeEventListener('pointermove', move); shelfZone.removeEventListener('pointerup', stop); };
+  const stop = () => {
+    window.removeEventListener('pointermove', move);
+    window.removeEventListener('pointerup', stop);
+    window.removeEventListener('pointercancel', stop);
+  };
   const move = (e) => {
     if (!(e.buttons & 1)) return stop();
     if (Math.abs(e.clientX - sx) + Math.abs(e.clientY - sy) < 8) return;
@@ -101,8 +105,9 @@ shelfZone.addEventListener('pointerdown', (ev) => {
       .catch((err) => toast(cleanError(err), 'error'))
       .finally(() => { hideDragBar(); setTimeout(() => { shelfDragged = false; }, 100); });
   };
-  shelfZone.addEventListener('pointermove', move);
-  shelfZone.addEventListener('pointerup', stop);
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', stop);
+  window.addEventListener('pointercancel', stop);
 });
 
 shelfZone.addEventListener('contextmenu', (ev) => {

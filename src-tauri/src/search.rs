@@ -35,13 +35,13 @@ pub struct Summary {
     pub ms: u64,
 }
 
-fn jobs() -> &'static Mutex<HashMap<u32, Arc<AtomicBool>>> {
-    static J: OnceLock<Mutex<HashMap<u32, Arc<AtomicBool>>>> = OnceLock::new();
+fn jobs() -> &'static Mutex<HashMap<u64, Arc<AtomicBool>>> {
+    static J: OnceLock<Mutex<HashMap<u64, Arc<AtomicBool>>>> = OnceLock::new();
     J.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Arrête la recherche `job` (nouvelle recherche, autre dossier ouvert, bouton « Arrêter »).
-pub fn cancel(job: u32) {
+pub fn cancel(job: u64) {
     if let Some(f) = jobs().lock().ok().and_then(|j| j.get(&job).cloned()) {
         f.store(true, Ordering::Relaxed);
     }
@@ -94,7 +94,7 @@ struct Queue {
 
 /// Parcourt `roots` (un dossier, ou plusieurs : tous les partages d'un NAS, 1.27.0) et envoie les résultats à `emit`
 /// par lots (au plus toutes les 150 ms) ; renvoie le dernier lot et le bilan.
-pub fn run(job: u32, roots: &[PathBuf], q: &Query, emit: &mut dyn FnMut(Vec<Hit>)) -> (Vec<Hit>, Summary) {
+pub fn run(job: u64, roots: &[PathBuf], q: &Query, emit: &mut dyn FnMut(Vec<Hit>)) -> (Vec<Hit>, Summary) {
     let started = Instant::now();
     let stop = Arc::new(AtomicBool::new(false));
     if let Ok(mut j) = jobs().lock() {

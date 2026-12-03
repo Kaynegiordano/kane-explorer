@@ -362,8 +362,14 @@ fn fmt_count(n: u64) -> String {
 /// « 2026-10-16T16:07:36 » → secondes depuis 1970 (heure locale ignorée : sert à afficher le jour).
 fn iso_to_secs(s: &str) -> Option<f64> {
     let d: Vec<i64> = s.get(..10)?.split('-').map(|x| x.parse().ok()).collect::<Option<_>>()?;
-    let t: Vec<i64> = s.get(11..19).map(|t| t.split(':').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
+    if d.len() != 3 {
+        return None;
+    }
     let (y, m, day) = (d[0], d[1], d[2]);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let t: Vec<i64> = s.get(11..19).map(|t| t.split(':').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
     // Jours depuis 1970 (algorithme de H. Hinnant)
     let y2 = if m <= 2 { y - 1 } else { y };
     let era = y2.div_euclid(400);
@@ -424,8 +430,10 @@ pub fn kanevas_exe() -> Option<PathBuf> {
         if !(n == "kanevas" || n == "kaneapp" || n.starts_with("kaneapp ") || n.starts_with("kanevas ")) {
             return None;
         }
-        let exe = uninstall.trim_start_matches('"').split(".exe").next()?.to_string() + ".exe";
-        let dir = Path::new(&exe).parent()?.to_path_buf();
+        let trimmed = uninstall.trim_start_matches('"');
+        let pos = trimmed.to_ascii_lowercase().find(".exe")?;
+        let exe = trimmed.get(..pos + 4)?;
+        let dir = Path::new(exe).parent()?.to_path_buf();
         ["KaneApp.exe", "Kanevas.exe"].iter().map(|e| dir.join(e)).find(|p| p.is_file())
     })
 }
@@ -493,6 +501,13 @@ mod tests {
         assert_eq!(f["Images"], "40 × 5 répétitions");
         assert_eq!(f["Contenu"], "BF16 · 40\u{202f}960 paramètres · 2 tenseurs");
         assert!(!i.pickle);
+    }
+
+    #[test]
+    fn iso_date_invalide_sans_panic() {
+        assert!(iso_to_secs("2026010100").is_none());
+        assert!(iso_to_secs("2026-99-99").is_none());
+        assert!(iso_to_secs("2026-10-16T16:07:36").is_some());
     }
 
     /// Fiches des vrais modèles : `MODEL_DIR=… cargo test --lib fiches_reelles -- --ignored --nocapture`

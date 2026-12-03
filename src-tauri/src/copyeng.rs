@@ -217,7 +217,9 @@ pub fn run(ops: &[(String, String, Option<String>)], mv: bool, emit: &mut dyn Fn
             Job::Rename { src, dst } => {
                 ctx.p.file = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 if let Some(parent) = dst.parent() {
-                    let _ = fs::create_dir_all(parent);
+                    if !parent.exists() {
+                        let _ = fs::create_dir_all(parent);
+                    }
                 }
                 if let Err(e) = fs::rename(&src, &dst) {
                     out.failed.push(format!("{} : {e}", src.display()));
@@ -227,7 +229,9 @@ pub fn run(ops: &[(String, String, Option<String>)], mv: bool, emit: &mut dyn Fn
             Job::File { src, dst, size, mv } => {
                 ctx.p.file = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 if let Some(parent) = dst.parent() {
-                    let _ = fs::create_dir_all(parent);
+                    if !parent.exists() {
+                        let _ = fs::create_dir_all(parent);
+                    }
                 }
                 match transfer(&src, &dst, mv, &mut ctx) {
                     Ok(()) => {

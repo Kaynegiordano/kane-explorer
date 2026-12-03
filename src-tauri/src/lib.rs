@@ -733,38 +733,39 @@ struct PasteOut {
 #[cfg(windows)]
 #[tauri::command]
 async fn paste(window: WebviewWindow, paths: Vec<String>, dest: String, cut: bool, decisions: Option<std::collections::HashMap<String, String>>) -> Result<PasteOut, String> {
-    let dest_path = PathBuf::from(&dest);
-    let same = |p: &Path| p.parent().map(|x| x.to_string_lossy().trim_end_matches('\\').eq_ignore_ascii_case(dest_path.to_string_lossy().trim_end_matches('\\'))).unwrap_or(false);
-    let mut todo = Vec::new();
-    for p in paths {
-        let src = PathBuf::from(&p);
-        let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        if !src.exists() {
-            return Err(format!("« {name} » n'existe plus"));
-        }
-        if cut && same(&src) {
-            continue; // déjà au bon endroit
-        }
-        if src.is_dir() && is_inside(&dest_path, &src) {
-            return Err(format!("Impossible de placer « {name} » dans lui-même"));
-        }
-        todo.push(p);
-    }
-    if todo.is_empty() {
-        return Ok(PasteOut::default());
-    }
-    if !dest_path.is_dir() {
-        return Err(format!("Le dossier « {dest} » n'existe plus"));
-    }
+    let dest_for_plan = dest.clone();
     let decisions = decisions.unwrap_or_default();
-    // Plan : chaque élément avec la décision prise pour lui (nom libre, remplacement, ignoré, fusion de dossiers)
-    let (ops, merged, replaced, tops, skipped) = {
+    let (ops, merged, replaced, tops, skipped) = blocking(move || -> Result<_, String> {
+        let dest_path = PathBuf::from(&dest_for_plan);
+        let same = |p: &Path| p.parent().map(|x| x.to_string_lossy().trim_end_matches('\\').eq_ignore_ascii_case(dest_path.to_string_lossy().trim_end_matches('\\'))).unwrap_or(false);
+        let mut todo = Vec::new();
+        for p in paths {
+            let src = PathBuf::from(&p);
+            let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if !src.exists() {
+                return Err(format!("« {name} » n'existe plus"));
+            }
+            if cut && same(&src) {
+                continue; // déjà au bon endroit
+            }
+            if src.is_dir() && is_inside(&dest_path, &src) {
+                return Err(format!("Impossible de placer « {name} » dans lui-même"));
+            }
+            todo.push(p);
+        }
+        if todo.is_empty() {
+            return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+        }
+        if !dest_path.is_dir() {
+            return Err(format!("Le dossier « {dest_for_plan} » n'existe plus"));
+        }
+        // Plan : chaque élément avec la décision prise pour lui (nom libre, remplacement, ignoré, fusion de dossiers)
         let (mut ops, mut merged, mut reserved, mut replaced, mut tops) = (Vec::new(), Vec::new(), std::collections::HashSet::new(), Vec::new(), Vec::new());
         let mut skipped = Vec::new();
         for p in &todo {
             let src = PathBuf::from(p);
             if !cut && same(&src) {
-                ops.push((p.clone(), dest.clone(), Some(copy_name(&dest_path, &src, &mut reserved))));
+                ops.push((p.clone(), dest_for_plan.clone(), Some(copy_name(&dest_path, &src, &mut reserved))));
                 continue;
             }
             let name = src.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -782,10 +783,14 @@ async fn paste(window: WebviewWindow, paths: Vec<String>, dest: String, cut: boo
                 tops.push(dest_path.join(src.file_name().unwrap_or_default())); // dossier fusionné : il reçoit des éléments
             }
         }
-        (ops, merged, replaced, tops, skipped)
-    };
+        Ok((ops, merged, replaced, tops, skipped))
+    })
+    .await??;
+    let dest_path = PathBuf::from(&dest);
     if ops.is_empty() {
-        let _ = window.emit("copy-history", serde_json::json!({ "move": cut, "dest": dest, "skipped": skipped, "copied": 0 }));
+        if !skipped.is_empty() {
+            let _ = window.emit("copy-history", serde_json::json!({ "move": cut, "dest": dest, "skipped": skipped, "copied": 0 }));
+        }
         return Ok(PasteOut::default());
     }
     let finals: Vec<(String, PathBuf, bool)> = ops
@@ -1161,6 +1166,10 @@ fn tracked<R: tauri::Runtime>(h: impl Fn(tauri::ipc::Invoke<R>) -> bool + Send +
 /// la durée du blocage est notée dans demarrage.log quand il reprend (ou toutes les 30 s s'il reste bloqué).
 fn start_main_thread_watchdog(app: tauri::AppHandle) {
     std::thread::spawn(move || loop {
+        if app.webview_windows().is_empty() {
+            std::thread::sleep(Duration::from_secs(4));
+            continue;
+        }
         std::thread::sleep(Duration::from_millis(1000));
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let sent = Instant::now();
@@ -1326,6 +1335,10 @@ fn start_ui_threads(app: &tauri::AppHandle) {
             std::thread::spawn(move || {
                 let mut last = win::network_signature();
                 loop {
+                    if handle.webview_windows().is_empty() {
+                        std::thread::sleep(std::time::Duration::from_secs(4));
+                        continue;
+                    }
                     std::thread::sleep(std::time::Duration::from_secs(2));
                     let now = win::network_signature();
                     if now != last {
@@ -1350,9 +1363,13 @@ fn start_ui_threads(app: &tauri::AppHandle) {
             // Lecteurs : prévient les fenêtres quand une clé USB, un disque... est branché ou retiré
             let handle = app.clone();
             std::thread::spawn(move || {
-                use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
+                use windows::Win32::Storage::FileSystem::GetLogicalDrives;
                 let mut last = unsafe { GetLogicalDrives() };
                 loop {
+                    if handle.webview_windows().is_empty() {
+                        std::thread::sleep(std::time::Duration::from_secs(4));
+                        continue;
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(500));
                     let now = unsafe { GetLogicalDrives() };
                     if now != last {
@@ -1806,9 +1823,19 @@ fn archive_progress(window: &WebviewWindow, job: u32) -> impl FnMut(u32, &str) +
     }
 }
 
+/// Clé unique par fenêtre + numéro de travail côté JS (évite toute collision multi-fenêtres).
+fn job_key(label: &str, job: u32) -> u64 {
+    let mut h: u32 = 2166136261;
+    for b in label.as_bytes() {
+        h = (h ^ (*b as u32)).wrapping_mul(16777619);
+    }
+    ((h as u64) << 32) | (job as u64)
+}
+
 #[tauri::command]
-async fn archive_list(job: u32, archive: String, password: Option<String>) -> Result<archive::ArchList, String> {
-    blocking(move || archive::list(job, &archive, password.as_deref())).await?
+async fn archive_list(window: WebviewWindow, job: u32, archive: String, password: Option<String>) -> Result<archive::ArchList, String> {
+    let key = job_key(window.label(), job);
+    blocking(move || archive::list(key, &archive, password.as_deref())).await?
 }
 
 #[tauri::command]
@@ -1818,31 +1845,34 @@ async fn archive_stamp(archive: String) -> Result<String, String> {
 
 #[tauri::command]
 async fn archive_extract(window: WebviewWindow, job: u32, archive: String, names: Vec<String>, dest: String, password: Option<String>) -> Result<Option<String>, String> {
+    let key = job_key(window.label(), job);
     let mut progress = archive_progress(&window, job);
-    blocking(move || archive::extract(job, &archive, &names, &dest, password.as_deref(), &mut progress)).await?
+    blocking(move || archive::extract(key, &archive, &names, &dest, password.as_deref(), &mut progress)).await?
 }
 
 #[tauri::command]
 async fn archive_extract_temp(window: WebviewWindow, job: u32, archive: String, names: Vec<String>, password: Option<String>) -> Result<Vec<String>, String> {
+    let key = job_key(window.label(), job);
     let mut progress = archive_progress(&window, job);
-    blocking(move || archive::extract_temp(job, &archive, &names, password.as_deref(), &mut progress)).await?
+    blocking(move || archive::extract_temp(key, &archive, &names, password.as_deref(), &mut progress)).await?
 }
 
 /// Compresse en .zip ou .7z (nom libre dans le dossier des éléments). Renvoie (archive créée, avertissement).
 #[tauri::command]
 async fn archive_create(window: WebviewWindow, job: u32, paths: Vec<String>, name: String, format: String) -> Result<(String, Option<String>), String> {
+    let key = job_key(window.label(), job);
     let mut progress = archive_progress(&window, job);
     blocking(move || {
         let parent = Path::new(paths.first().ok_or("Rien à compresser")?).parent().ok_or("Chemin invalide")?.to_path_buf();
         let out = archive::free_name(&parent, &name).to_string_lossy().into_owned();
-        archive::create(job, &paths, &out, &format, &mut progress).map(|w| (out, w))
+        archive::create(key, &paths, &out, &format, &mut progress).map(|w| (out, w))
     })
     .await?
 }
 
 #[tauri::command]
-fn archive_cancel(job: u32) {
-    archive::cancel(job);
+fn archive_cancel(window: WebviewWindow, job: u32) {
+    archive::cancel(job_key(window.label(), job));
 }
 
 #[tauri::command]
@@ -2311,11 +2341,12 @@ struct SearchDone {
 #[allow(clippy::too_many_arguments)]
 async fn search_tree(window: WebviewWindow, job: u32, root: String, roots: Option<Vec<String>>, words: Vec<String>, exts: Vec<String>, dirs: bool, hidden: bool, protected: bool, max: usize) -> Result<SearchDone, String> {
     let (app, label) = (window.app_handle().clone(), window.label().to_string());
+    let key = job_key(&label, job);
     // Plusieurs dossiers de départ (1.27.0) : tous les dossiers partagés d'un ordinateur du réseau, ou de tout le Réseau
     let roots: Vec<PathBuf> = roots.filter(|r| !r.is_empty()).unwrap_or_else(|| vec![root]).into_iter().map(PathBuf::from).collect();
     blocking(move || {
         let q = search::Query { words, exts, dirs, hidden, protected, max: max.clamp(1, 50_000) };
-        let (rest, summary) = search::run(job, &roots, &q, &mut |batch| {
+        let (rest, summary) = search::run(key, &roots, &q, &mut |batch| {
             let entries: Vec<Entry> = batch.iter().map(|h| path_entry(&h.path, &h.meta)).collect();
             let _ = app.emit_to(label.as_str(), "search-hits", serde_json::json!({ "job": job, "entries": entries }));
         });
@@ -2471,7 +2502,7 @@ fn game_journal(app: tauri::AppHandle, on: Option<bool>) -> Result<bool, String>
 
 #[tauri::command]
 async fn trash_list() -> Result<Vec<trash::TrashItem>, String> {
-    blocking(|| trash::list(&drive_letters())).await
+    blocking(|| trash::list(&index::fixed_drives())).await
 }
 
 /// Restaure des éléments de la Corbeille (chemins `$R…`) : (chemins restaurés, erreurs).
@@ -2509,8 +2540,8 @@ async fn trash_empty(window: WebviewWindow) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn search_cancel(job: u32) {
-    search::cancel(job);
+fn search_cancel(window: WebviewWindow, job: u32) {
+    search::cancel(job_key(window.label(), job));
 }
 
 /// Barre d'adresse : « ~ » (dossier personnel) et variables d'environnement (%APPDATA%, %USERPROFILE%…) ;
@@ -2766,14 +2797,23 @@ async fn native_preview_close(window: WebviewWindow) -> Result<(), String> {
     on_main(&window, |_| win::native_preview_close()).await
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn pct_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
+            if let (Some(hi), Some(lo)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                out.push((hi << 4) | lo);
                 i += 3;
                 continue;
             }
@@ -2784,7 +2824,106 @@ fn pct_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Sert les miniatures Windows : http://thumb.localhost/<chemin encodé>?s=taille&m=t|i
+/// Cache RAM LRU (24 Mo) pour les miniatures Windows : retour instantané au défilement et au changement d'onglet.
+#[cfg(windows)]
+mod thumb_cache {
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    const MAX_BYTES: usize = 24 * 1024 * 1024;
+    type Key = (String, i32, u8, u64, u64);
+
+    struct Cache {
+        map: HashMap<Key, (Vec<u8>, &'static str, u64)>,
+        bytes: usize,
+        tick: u64,
+    }
+
+    fn cache() -> &'static Mutex<Cache> {
+        static C: OnceLock<Mutex<Cache>> = OnceLock::new();
+        C.get_or_init(|| Mutex::new(Cache { map: HashMap::new(), bytes: 0, tick: 0 }))
+    }
+
+    pub fn get(k: &Key) -> Option<(Vec<u8>, &'static str)> {
+        let mut c = cache().lock().ok()?;
+        c.tick += 1;
+        let t = c.tick;
+        let entry = c.map.get_mut(k)?;
+        entry.2 = t;
+        Some((entry.0.clone(), entry.1))
+    }
+
+    pub fn put(k: Key, data: Vec<u8>, mime: &'static str) {
+        if data.len() > 2 * 1024 * 1024 {
+            return;
+        }
+        let Ok(mut c) = cache().lock() else { return };
+        if let Some((old, _, _)) = c.map.remove(&k) {
+            c.bytes = c.bytes.saturating_sub(old.len());
+        }
+        c.bytes += data.len();
+        c.tick += 1;
+        let t = c.tick;
+        c.map.insert(k, (data, mime, t));
+        while c.bytes > MAX_BYTES && c.map.len() > 1 {
+            if let Some(oldest) = c.map.iter().min_by_key(|(_, v)| v.2).map(|(k, _)| k.clone()) {
+                if let Some((old, _, _)) = c.map.remove(&oldest) {
+                    c.bytes = c.bytes.saturating_sub(old.len());
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Pool dédié de 4 fils STA : ne sature jamais le pool `spawn_blocking` utilisé par `list_dir` / `paste`,
+    /// et sert d'abord les requêtes les plus récentes (LIFO) lors d'un défilement rapide.
+    struct Pool {
+        queue: Mutex<VecDeque<(String, tauri::UriSchemeResponder)>>,
+        cv: Condvar,
+    }
+
+    fn pool() -> &'static Pool {
+        static P: OnceLock<Pool> = OnceLock::new();
+        P.get_or_init(|| {
+            let p = Pool { queue: Mutex::new(VecDeque::new()), cv: Condvar::new() };
+            for _ in 0..4 {
+                std::thread::spawn(|| {
+                    let _com = crate::win::ComGuard::sta();
+                    let pool = pool();
+                    loop {
+                        let job = {
+                            let mut q = pool.queue.lock().unwrap();
+                            while q.is_empty() {
+                                q = pool.cv.wait(q).unwrap();
+                            }
+                            q.pop_back()
+                        };
+                        if let Some((uri, responder)) = job {
+                            responder.respond(crate::thumb_response(&uri));
+                        }
+                    }
+                });
+            }
+            p
+        })
+    }
+
+    pub fn submit(uri: String, responder: tauri::UriSchemeResponder) {
+        let p = pool();
+        let mut q = p.queue.lock().unwrap();
+        // Si une rafale de défilement dépasse 160 miniatures en attente, on répond 404 aux plus anciennes hors-écran
+        while q.len() >= 160 {
+            if let Some((_, stale)) = q.pop_front() {
+                stale.respond(tauri::http::Response::builder().status(404).body(Vec::new()).unwrap());
+            }
+        }
+        q.push_back((uri, responder));
+        p.cv.notify_one();
+    }
+}
+
+/// Sert les miniatures Windows : http://thumb.localhost/<chemin encodé>?s=taille&m=t|i|c
 #[cfg(windows)]
 fn thumb_response(uri: &str) -> tauri::http::Response<Vec<u8>> {
     let rest = uri.splitn(4, '/').nth(3).unwrap_or("");
@@ -2803,11 +2942,28 @@ fn thumb_response(uri: &str) -> tauri::http::Response<Vec<u8>> {
         }
     }
     let builder = tauri::http::Response::builder().header("Access-Control-Allow-Origin", "*");
-    match win::thumbnail_png(&path, size, thumb_only, cache_only) {
-        Ok(png) => builder
-            .header("Content-Type", "image/png")
-            .header("Cache-Control", "max-age=86400")
-            .body(png),
+    let mode_bits = (thumb_only as u8) | ((cache_only as u8) << 1);
+    let stamp = fs::metadata(&path).ok().map(|m| (millis(m.modified()), m.len()));
+    let key = stamp.map(|(mt, sz)| (path.to_lowercase(), size, mode_bits, mt, sz));
+    if let Some(ref k) = key {
+        if let Some((bytes, mime)) = thumb_cache::get(k) {
+            return builder
+                .header("Content-Type", mime)
+                .header("Cache-Control", "max-age=86400")
+                .body(bytes)
+                .unwrap();
+        }
+    }
+    match win::thumbnail_encoded(&path, size, thumb_only, cache_only) {
+        Ok((bytes, mime)) => {
+            if let Some(k) = key {
+                thumb_cache::put(k, bytes.clone(), mime);
+            }
+            builder
+                .header("Content-Type", mime)
+                .header("Cache-Control", "max-age=86400")
+                .body(bytes)
+        }
         Err(_) => builder.status(404).body(Vec::new()),
     }
     .unwrap()
@@ -2843,6 +2999,9 @@ pub fn run() {
         .manage(extras::SizeCache::default())
         .register_asynchronous_uri_scheme_protocol("thumb", |_ctx, request, responder| {
             let uri = request.uri().to_string();
+            #[cfg(windows)]
+            thumb_cache::submit(uri, responder);
+            #[cfg(not(windows))]
             tauri::async_runtime::spawn_blocking(move || responder.respond(thumb_response(&uri)));
         })
         .setup(|app| {
@@ -2905,8 +3064,13 @@ pub fn run() {
                     });
                 }
             }
-            // Fenêtre fermée : on arrête sa surveillance de dossier
+            // Fenêtre fermée : on arrête sa surveillance de dossier, l'aperçu natif et les hooks obsolètes
             if let tauri::WindowEvent::Destroyed = event {
+                #[cfg(windows)]
+                {
+                    let _ = win::native_preview_close();
+                    dropstage::purge_dead();
+                }
                 if let Ok(mut map) = window.state::<WatchState>().0.lock() {
                     let prefix = format!("{}#", window.label());
                     map.retain(|k, _| k != window.label() && !k.starts_with(&prefix));
@@ -3070,6 +3234,13 @@ pub fn run() {
 #[cfg(test)]
 mod paste_tests {
     use super::*;
+
+    #[test]
+    fn pct_decode_utf8_sans_panic() {
+        assert_eq!(pct_decode("C:/Images/100%€/%aé/test%20ok.png"), "C:/Images/100%€/%aé/test ok.png");
+        assert_eq!(pct_decode("%"), "%");
+        assert_eq!(pct_decode("%2"), "%2");
+    }
 
     /// La surveillance du fil principal reconnaît un glisser même quand une commande s'exécute pendant ce temps.
     #[test]

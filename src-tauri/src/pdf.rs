@@ -24,12 +24,9 @@ fn render_pages(src: &Path) -> Result<Vec<Vec<u8>>, String> {
             StorageFile,
         },
         UI::Color,
-        Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED},
     };
     let e = |x: windows::core::Error| x.message();
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    let _com = crate::win::ComGuard::mta();
     let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(src.to_string_lossy().as_ref()))
         .and_then(|a| a.join())
         .map_err(|x| format!("fichier illisible ({})", e(x)))?;

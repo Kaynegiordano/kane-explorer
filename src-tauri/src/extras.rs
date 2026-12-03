@@ -2,9 +2,9 @@
 //! Wallpaper Engine, Git, analyse de l'espace disque, doublons, renommage en lot, ffmpeg.
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::hash::Hasher;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -590,28 +590,27 @@ pub struct DupFile {
     pub modified: u64,
 }
 
-fn hash_file(p: &Path, limit: Option<u64>) -> Option<u64> {
+fn hash_file(p: &Path, limit: Option<u64>, buf: &mut [u8]) -> Option<[u8; 32]> {
     let f = File::open(p).ok()?;
     let mut r: Box<dyn Read> = match limit {
         Some(l) => Box::new(f.take(l)),
         None => Box::new(f),
     };
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    let mut buf = vec![0u8; 1 << 20];
+    let mut h = Sha256::new();
     loop {
         if CANCEL.load(Ordering::Relaxed) {
             return None;
         }
-        let n = r.read(&mut buf).ok()?;
+        let n = r.read(buf).ok()?;
         if n == 0 {
             break;
         }
-        h.write(&buf[..n]);
+        h.update(&buf[..n]);
     }
-    Some(h.finish())
+    Some(h.finalize().into())
 }
 
-/// Fichiers identiques (même taille, puis même contenu), récursif.
+/// Fichiers identiques (même taille, puis même contenu SHA-256), récursif.
 pub fn find_duplicates(dir: &Path) -> Vec<Vec<DupFile>> {
     CANCEL.store(false, Ordering::Relaxed);
     let mut by_size: HashMap<u64, Vec<DupFile>> = HashMap::new();
@@ -641,18 +640,20 @@ pub fn find_duplicates(dir: &Path) -> Vec<Vec<DupFile>> {
         }
     }
     let mut groups = Vec::new();
+    let mut quick_buf = vec![0u8; 64 * 1024];
+    let mut full_buf = vec![0u8; 256 * 1024];
     for (_, files) in by_size.into_iter().filter(|(_, v)| v.len() > 1) {
-        // 1) empreinte rapide sur le début du fichier, 2) empreinte complète
-        let mut quick: HashMap<u64, Vec<DupFile>> = HashMap::new();
+        // 1) empreinte rapide SHA-256 sur le début du fichier, 2) empreinte SHA-256 complète
+        let mut quick: HashMap<[u8; 32], Vec<DupFile>> = HashMap::new();
         for f in files {
-            if let Some(h) = hash_file(Path::new(&f.path), Some(64 * 1024)) {
+            if let Some(h) = hash_file(Path::new(&f.path), Some(64 * 1024), &mut quick_buf) {
                 quick.entry(h).or_default().push(f);
             }
         }
         for (_, cands) in quick.into_iter().filter(|(_, v)| v.len() > 1) {
-            let mut full: HashMap<u64, Vec<DupFile>> = HashMap::new();
+            let mut full: HashMap<[u8; 32], Vec<DupFile>> = HashMap::new();
             for f in cands {
-                if let Some(h) = hash_file(Path::new(&f.path), None) {
+                if let Some(h) = hash_file(Path::new(&f.path), None, &mut full_buf) {
                     full.entry(h).or_default().push(f);
                 }
             }
@@ -789,12 +790,27 @@ pub fn tool_available(name: &str) -> bool {
 }
 
 fn duration_secs(input: &Path) -> Option<f64> {
-    let out = quiet("ffprobe")
+    let probe = crate::video::ffmpeg_path()
+        .and_then(|p| p.parent().map(|d| d.join("ffprobe.exe")))
+        .filter(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "ffprobe".to_string());
+    if let Ok(out) = quiet(&probe)
         .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
         .arg(input)
         .output()
-        .ok()?;
-    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    {
+        if let Ok(v) = String::from_utf8_lossy(&out.stdout).trim().parse::<f64>() {
+            if v > 0.0 {
+                return Some(v);
+            }
+        }
+    }
+    #[cfg(windows)]
+    if let Some(secs) = crate::win::media_duration_secs(&input.to_string_lossy()) {
+        return Some(secs);
+    }
+    None
 }
 
 /// Convertit un fichier avec ffmpeg selon un préréglage. Renvoie le chemin créé.

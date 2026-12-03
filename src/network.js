@@ -168,7 +168,7 @@ function netItemMenu(sel) {
 {
   const base = blockedVirtual;
   blockedVirtual = function () {
-    if (tab?.net && !tab.deep) { toast('Ouvrez d’abord un dossier partagé (double-clic)', 'error'); return true; }
+    if (tab?.net && !tab.deep) { toast('Ouvrez d’abord un dossier partagé', 'error'); return true; }
     return base();
   };
 }

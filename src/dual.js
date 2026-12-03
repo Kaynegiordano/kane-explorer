@@ -50,19 +50,25 @@ function activatePane(p) {
 
 function watchOther() {
   const t = dual.on ? otherPane()?.tab : null;
-  invoke('watch_dir', { path: t && t.path !== HOME && !t.virtual && !t.trash ? t.path : null, slot: 1 }).catch(() => {});
+  invoke('watch_dir', { path: t && t.path !== HOME && !t.virtual && !t.trash && !t.net ? t.path : null, slot: 1 }).catch(() => {});
 }
 
 function paintPaneHeads() {
   if (!dual.on) return;
+  const t0 = dual.panes[0] === dual.active ? tab : dual.panes[0]?.tab;
+  const t1 = dual.panes[1] === dual.active ? tab : dual.panes[1]?.tab;
+  const realDir = (t) => t && t.path !== HOME && t.path !== TRASH && t.path !== NETWORK && !t.virtual && !t.trash && !t.net && !t.deep;
+  const canCompare = realDir(t0) && realDir(t1) && !samePath(t0.path, t1.path) && typeof compareFolders === 'function';
   dual.panes.forEach((p, i) => {
     const t = p === dual.active ? tab : p.tab;
     const wrap = dual.wraps[i];
     wrap.classList.toggle('active', p === dual.active);
     const head = wrap.querySelector('.pane-head');
     const title = t ? tabTitle(t) : '';
-    const path = t && t.path !== HOME && t.path !== TRASH ? t.path : '';
-    head.innerHTML = `${ICON_FOLDER}<b>${esc(title)}</b><span>${esc(path)}</span>` +
+    const path = t && t.path !== HOME && t.path !== TRASH && t.path !== NETWORK ? t.path : '';
+    const icon = t?.path === NETWORK ? ICON_NETWORK : ICON_FOLDER;
+    head.innerHTML = `${icon}<b>${esc(title)}</b><span>${esc(path)}</span>` +
+      (i === 1 && canCompare ? '<button class="pane-x pane-cmp" title="Comparer les deux panneaux">⇄</button>' : '') +
       (i === 1 ? '<button class="pane-x" title="Fermer le second panneau (Ctrl+Maj+D)">✕</button>' : '');
   });
 }
@@ -72,7 +78,7 @@ async function refreshPane(p) {
   if (!dual.on || !p) return;
   if (p === dual.active) { refresh(); return; }
   const t = p.tab;
-  if (!t || t.virtual || t.trash || t.deep) return;
+  if (!t || t.virtual || t.trash || t.deep || t.net) return;
   let entries = null;
   if (t.path !== HOME) {
     try { entries = prepare(await invoke('list_dir', { path: t.path })); } catch { return; }
@@ -81,7 +87,7 @@ async function refreshPane(p) {
   withPane(p, () => {
     if (entries) t.entries = entries;
     const top = els.content.scrollTop;
-    render();
+    render(true);
     els.content.scrollTop = top;
     renderWindow(true);
   });
@@ -180,6 +186,15 @@ const paneOfTarget = (target) => dual.panes.find((p) => p.el.parentElement?.cont
 for (const type of ['pointerdown', 'wheel', 'contextmenu', 'focusin']) {
   document.querySelector('.workspace').addEventListener(type, (ev) => {
     if (!dual.on) return;
+    if (ev.target.closest?.('.pane-cmp')) {
+      ev.preventDefault(); ev.stopPropagation();
+      if (type === 'pointerdown') {
+        const a = dual.panes[0] === dual.active ? tab : dual.panes[0]?.tab;
+        const b = dual.panes[1] === dual.active ? tab : dual.panes[1]?.tab;
+        if (a?.path && b?.path) compareFolders(a.path, b.path);
+      }
+      return;
+    }
     if (ev.target.closest?.('.pane-x')) { ev.preventDefault(); ev.stopPropagation(); if (type === 'pointerdown') dualOff(); return; }
     const p = paneOfTarget(ev.target);
     if (p && p !== dual.active) activatePane(p);
@@ -222,7 +237,7 @@ listen('dir-changed', (ev) => {
   const base = copyMoveTo;
   copyMoveTo = async function (sel, cut) {
     const o = dual.on ? otherPane()?.tab : null;
-    if (!o || o.path === HOME || o.virtual || o.trash || o.deep || !sel.length || sel.some((e) => e.virtual) || tab.trash) return base(sel, cut);
+    if (!o || o.path === HOME || o.virtual || o.trash || o.deep || o.net || !sel.length || sel.some((e) => e.virtual) || tab.trash || (tab.net && !tab.deep)) return base(sel, cut);
     const dest = o.path;
     const paths = withCompanions(sel.map((e) => e.path));
     try {

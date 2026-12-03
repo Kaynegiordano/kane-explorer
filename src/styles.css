@@ -320,10 +320,14 @@ main { display: flex; flex-direction: column; min-width: 0; min-height: 0; backg
 }
 .modal .row-inline { display: flex; gap: 8px; align-items: center; padding: 4px 0 0 26px; }
 .modal .foot { display: flex; gap: 8px; justify-content: space-between; align-items: center; padding-top: 14px; border-top: 1px solid var(--border); flex-wrap: wrap; }
-.modal .btn { height: 32px; padding: 0 14px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); }
-.modal .btn:hover { border-color: var(--accent); }
-.modal .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-.modal .btn.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+.btn { height: 28px; padding: 0 11px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); font-size: 13px; white-space: nowrap; }
+.btn:hover:not(:disabled) { border-color: var(--accent); background: var(--hover); }
+.btn:disabled { opacity: .45; cursor: default; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 88%, #000); border-color: var(--accent); }
+.btn.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+.btn.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 88%, #000); border-color: var(--danger); }
+.modal .btn { height: 32px; padding: 0 14px; font-size: inherit; }
 .modal .link { color: var(--accent); padding: 0; }
 .modal .link:hover { text-decoration: underline; }
 
@@ -339,8 +343,10 @@ body.single-click .item:hover .name span, body.single-click .item:hover .label {
   background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow);
 }
 .menu button { display: flex; align-items: center; gap: 10px; width: 100%; padding: 7px 10px; border-radius: 6px; text-align: left; }
-.menu button:hover { background: var(--hover); }
+.menu button:hover, .menu button.kbd-sel, .menu button:focus-visible { background: var(--hover); outline: none; }
 .menu button:disabled { opacity: .4; cursor: default; background: none; }
+.search-clear { width: 22px; height: 22px; border-radius: 5px; display: grid; place-items: center; color: var(--muted); font-size: 12px; flex-shrink: 0; }
+.search-clear:hover { background: var(--hover); color: var(--text); }
 .menu .kbd { margin-left: auto; padding-left: 16px; color: var(--muted); font-size: 12px; }
 .menu hr { border: 0; border-top: 1px solid var(--border); margin: 4px 2px; }
 .menu .danger { color: var(--danger); }

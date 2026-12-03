@@ -27,9 +27,11 @@ function peekShow(e) {
   el.id = 'peek';
   const src = modelPreview(e) || e;
   const isVideo = VIDEO_VIEW.has(src.ext);
+  if (isVideo && typeof endHover === 'function') endHover(); // évite deux <video> en parallèle sur le même fichier
+  const imgSrc = !isVideo && src.size > 2 * 1024 * 1024 ? thumbUrl(src.path, 720) : assetOrThumb(src, 720);
   el.innerHTML = (isVideo
     ? `<video src="${convertFileSrc(src.path)}" muted autoplay loop playsinline></video>`
-    : `<img src="${assetOrThumb(src, 720)}" alt="" draggable="false">`) +
+    : `<img src="${imgSrc}" alt="" draggable="false">`) +
     `<div class="peek-cap"><b>${esc(e.display || e.name)}</b><span class="peek-dim"></span><span>${esc(fmtSize(e.size))}</span></div>`;
   document.body.append(el);
   peekEl = el;

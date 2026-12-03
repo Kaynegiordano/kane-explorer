@@ -188,10 +188,11 @@ fn dhash(img: &image::DynamicImage) -> u64 {
 fn image_hash(p: &Path) -> Option<(u64, u32, u32)> {
     let (w, h) = image::image_dimensions(p).ok()?;
     #[cfg(windows)]
-    if let Ok(png) = crate::win::thumbnail_png(&p.to_string_lossy(), 128, true, true) {
-        if let Ok(t) = image::load_from_memory(&png) {
+    if let Ok((tw, th, rgb)) = crate::win::thumbnail_rgb(&p.to_string_lossy(), 128, true) {
+        if let Some(buf) = image::RgbImage::from_raw(tw, th, rgb) {
+            let t = image::DynamicImage::ImageRgb8(buf);
             // Une miniature de forme différente (bandes ajoutées) fausserait l'empreinte : on la vérifie
-            let (tr, r) = (t.width() as f64 / t.height().max(1) as f64, w as f64 / h.max(1) as f64);
+            let (tr, r) = (tw as f64 / th.max(1) as f64, w as f64 / h.max(1) as f64);
             if (tr - r).abs() / r.max(tr) < 0.05 {
                 return Some((dhash(&t), w, h));
             }

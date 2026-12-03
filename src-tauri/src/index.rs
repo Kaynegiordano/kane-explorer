@@ -39,10 +39,10 @@ impl Index {
     /// Chemin complet d'un nœud (racine = « C: »).
     fn path(&self, mut i: usize) -> String {
         let mut parts = Vec::new();
-        loop {
+        for _ in 0..256 {
             parts.push(String::from_utf8_lossy(self.name(i)).into_owned());
             let p = self.nodes[i].parent;
-            if p == NONE {
+            if p == NONE || (p as usize) >= self.nodes.len() {
                 break;
             }
             i = p as usize;
@@ -62,8 +62,8 @@ struct Live {
     building: bool,
     built_at: u64,
     build_ms: u64,
-    added: Vec<String>,
-    removed: HashSet<String>,
+    added: Arc<Vec<String>>,
+    removed: Arc<HashSet<String>>,
     dir: PathBuf,
     watchers: Vec<notify::RecommendedWatcher>,
 }
@@ -86,7 +86,7 @@ fn file(dir: &Path) -> PathBuf {
 
 /// Disques fixes (pas les clés USB ni les lecteurs réseau).
 #[cfg(windows)]
-fn fixed_drives() -> Vec<String> {
+pub(crate) fn fixed_drives() -> Vec<String> {
     use windows::core::HSTRING;
     use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
     let mask = unsafe { GetLogicalDrives() };
@@ -97,7 +97,7 @@ fn fixed_drives() -> Vec<String> {
         .collect()
 }
 #[cfg(not(windows))]
-fn fixed_drives() -> Vec<String> {
+pub(crate) fn fixed_drives() -> Vec<String> {
     Vec::new()
 }
 
@@ -233,15 +233,21 @@ fn load(path: &Path) -> Option<Index> {
     }
     let count = u32::from_le_bytes(head[6..10].try_into().ok()?) as usize;
     let names_len = u32::from_le_bytes(head[10..14].try_into().ok()?) as usize;
-    if count > MAX_NODES + 64 {
+    if count > MAX_NODES + 64 || names_len > 512 * 1024 * 1024 {
         return None;
     }
-    let mut raw = vec![0u8; count * 11];
+    let mut raw = vec![0u8; count.checked_mul(11)?];
     r.read_exact(&mut raw).ok()?;
-    let nodes = raw
-        .chunks_exact(11)
-        .map(|c| Node { parent: u32::from_le_bytes(c[0..4].try_into().unwrap()), off: u32::from_le_bytes(c[4..8].try_into().unwrap()), len: u16::from_le_bytes(c[8..10].try_into().unwrap()), dir: c[10] != 0 })
-        .collect();
+    let mut nodes = Vec::with_capacity(count);
+    for c in raw.chunks_exact(11) {
+        let parent = u32::from_le_bytes(c[0..4].try_into().unwrap());
+        let off = u32::from_le_bytes(c[4..8].try_into().unwrap());
+        let len = u16::from_le_bytes(c[8..10].try_into().unwrap());
+        if (parent != NONE && (parent as usize) >= count) || (off as usize).checked_add(len as usize).is_none_or(|e| e > names_len) {
+            return None;
+        }
+        nodes.push(Node { parent, off, len, dir: c[10] != 0 });
+    }
     let mut names = vec![0u8; names_len];
     r.read_exact(&mut names).ok()?;
     Some(Index { nodes, names })
@@ -269,12 +275,14 @@ pub fn start(dir: &Path) {
             l.index = loaded.map(Arc::new);
         }
         watch();
-        // L'index du disque ne connaît pas ce qui a changé pendant que Kane était fermé : il sert tout de suite,
-        // puis il est toujours refait en fond (priorité basse), une fois Windows démarré.
-        if live().lock().map(|l| l.index.is_some()).unwrap_or(false) {
-            std::thread::sleep(Duration::from_secs(if age > Duration::from_secs(12 * 3600) { 90 } else { 30 }));
+        // Si l'index du disque existe et a moins de 12 h, on évite de rescanner tout le PC 30 s après le démarrage
+        let fresh = live().lock().map(|l| l.index.is_some()).unwrap_or(false) && age < Duration::from_secs(12 * 3600);
+        if !fresh {
+            if live().lock().map(|l| l.index.is_some()).unwrap_or(false) {
+                std::thread::sleep(Duration::from_secs(90));
+            }
+            rebuild();
         }
-        rebuild();
         // Kane reste lancé des jours (arrière-plan) : l'observateur peut manquer des changements quand Windows en
         // envoie trop d'un coup ; l'index est donc refait toutes les 12 h, comme annoncé (1.25.3)
         while ON.load(Ordering::SeqCst) {
@@ -290,11 +298,14 @@ pub fn start(dir: &Path) {
 /// Arrête et efface l'index.
 pub fn stop(dir: &Path) {
     ON.store(false, Ordering::SeqCst);
-    let mut l = live().lock().unwrap();
-    l.index = None;
-    l.watchers.clear();
-    l.added.clear();
-    l.removed.clear();
+    let dropped = {
+        let mut l = live().lock().unwrap();
+        l.index = None;
+        l.added = Arc::new(Vec::new());
+        l.removed = Arc::new(HashSet::new());
+        std::mem::take(&mut l.watchers)
+    };
+    drop(dropped);
     let _ = fs::remove_file(file(dir));
     let _ = fs::remove_file(flag(dir));
 }
@@ -333,8 +344,8 @@ fn rebuild() {
     l.index = Some(Arc::new(ix));
     l.built_at = now_ms();
     l.build_ms = ms;
-    l.added.clear();
-    l.removed.clear();
+    l.added = Arc::new(Vec::new());
+    l.removed = Arc::new(HashSet::new());
 }
 
 /// Un observateur récursif par disque fixe : chaque création / suppression / renommage met l'index à jour.
@@ -368,10 +379,10 @@ fn watch() {
                 // Renommage « Both » : premier chemin = ancien nom, second = nouveau
                 let is_old = rem && (!add || k == 0);
                 if is_old {
-                    l.removed.insert(s.to_lowercase());
+                    Arc::make_mut(&mut l.removed).insert(s.to_lowercase());
                 } else if add {
-                    l.removed.remove(&s.to_lowercase());
-                    l.added.push(s);
+                    Arc::make_mut(&mut l.removed).remove(&s.to_lowercase());
+                    Arc::make_mut(&mut l.added).push(s);
                 }
             }
             let changes = l.added.len() + l.removed.len();
@@ -386,9 +397,8 @@ fn watch() {
             ws.push(w);
         }
     }
-    if let Ok(mut l) = live().lock() {
-        l.watchers = ws;
-    }
+    let prev = live().lock().map(|mut l| std::mem::replace(&mut l.watchers, ws)).unwrap_or_default();
+    drop(prev);
 }
 
 /* ---------------- Recherche ---------------- */
@@ -428,7 +438,7 @@ pub fn search(query: &str, max: usize) -> Option<(Vec<String>, usize)> {
     }
     let (ix, added, removed) = {
         let l = live().lock().ok()?;
-        (l.index.clone()?, l.added.clone(), l.removed.clone())
+        (l.index.clone()?, Arc::clone(&l.added), Arc::clone(&l.removed))
     };
     let n = ix.nodes.len();
     let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);

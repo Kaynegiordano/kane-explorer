@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 use windows::core::{w, Interface, Result, HSTRING, PCSTR, PCWSTR};
-use windows::Win32::Foundation::{E_FAIL, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{GlobalFree, E_FAIL, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Com::IDataObject;
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -18,6 +18,40 @@ const DROPEFFECT_COPY: u32 = 1;
 const DROPEFFECT_MOVE: u32 = 2;
 const DROPEFFECT_LINK: u32 = 4;
 const CMIC_MASK_UNICODE: u32 = 0x4000;
+
+/// Garde RAII COM : appelle `CoUninitialize` à la sortie seulement si `CoInitializeEx` a réussi.
+pub(crate) struct ComGuard(bool);
+
+impl ComGuard {
+    pub(crate) fn init(coinit: windows::Win32::System::Com::COINIT) -> Self {
+        let ok = unsafe { windows::Win32::System::Com::CoInitializeEx(None, coinit).is_ok() };
+        Self(ok)
+    }
+    pub(crate) fn mta() -> Self {
+        Self::init(windows::Win32::System::Com::COINIT_MULTITHREADED)
+    }
+    #[allow(dead_code)]
+    pub(crate) fn sta() -> Self {
+        Self::init(windows::Win32::System::Com::COINIT_APARTMENTTHREADED)
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
 
 pub(crate) fn shell_items(paths: &[String]) -> Result<IShellItemArray> {
     unsafe {
@@ -74,7 +108,10 @@ pub fn context_menu(hwnd: HWND, paths: &[String]) -> Result<()> {
         let items = shell_items(paths)?;
         let cm: IContextMenu = items.BindToHandler(None, &BHID_SFUIObject)?;
         let menu = CreatePopupMenu()?;
-        cm.QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE).ok()?;
+        if let Err(e) = cm.QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE).ok() {
+            let _ = DestroyMenu(menu);
+            return Err(e);
+        }
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -145,9 +182,15 @@ pub fn clipboard_text(hwnd: HWND, text: &str) -> Result<()> {
     let bytes: Vec<u8> = wide.iter().flat_map(|c| c.to_le_bytes()).collect();
     unsafe {
         let g = global_bytes(&bytes)?;
-        OpenClipboard(Some(hwnd))?;
+        if let Err(e) = OpenClipboard(Some(hwnd)) {
+            let _ = GlobalFree(Some(g));
+            return Err(e);
+        }
         let _ = EmptyClipboard();
         let r = SetClipboardData(13, Some(HANDLE(g.0))); // CF_UNICODETEXT
+        if r.is_err() {
+            let _ = GlobalFree(Some(g));
+        }
         let _ = CloseClipboard();
         r.map(|_| ())
     }
@@ -157,6 +200,10 @@ fn global_bytes(data: &[u8]) -> Result<HGLOBAL> {
     unsafe {
         let g = GlobalAlloc(GMEM_MOVEABLE, data.len().max(1))?;
         let p = GlobalLock(g) as *mut u8;
+        if p.is_null() {
+            let _ = GlobalFree(Some(g));
+            return Err(E_FAIL.into());
+        }
         std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
         let _ = GlobalUnlock(g);
         Ok(g)
@@ -175,28 +222,56 @@ fn clipboard_set_ex(hwnd: HWND, paths: &[String], cut: bool, image: Option<(Vec<
         let header = std::mem::size_of::<DROPFILES>();
         let files = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, header + wide.len() * 2)?;
         let ptr = GlobalLock(files) as *mut u8;
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(files));
+            return Err(E_FAIL.into());
+        }
         let df = ptr as *mut DROPFILES;
         (*df).pFiles = header as u32;
         (*df).fWide = true.into();
         std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, ptr.add(header), wide.len() * 2);
         let _ = GlobalUnlock(files);
 
-        let effect = GlobalAlloc(GMEM_MOVEABLE, 4)?;
+        let effect = match GlobalAlloc(GMEM_MOVEABLE, 4) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = GlobalFree(Some(files));
+                return Err(e);
+            }
+        };
         let p = GlobalLock(effect) as *mut u32;
+        if p.is_null() {
+            let _ = GlobalFree(Some(effect));
+            let _ = GlobalFree(Some(files));
+            return Err(E_FAIL.into());
+        }
         *p = if cut { DROPEFFECT_MOVE } else { DROPEFFECT_COPY | DROPEFFECT_LINK };
         let _ = GlobalUnlock(effect);
 
-        OpenClipboard(Some(hwnd))?;
+        if let Err(e) = OpenClipboard(Some(hwnd)) {
+            let _ = GlobalFree(Some(effect));
+            let _ = GlobalFree(Some(files));
+            return Err(e);
+        }
         let _ = EmptyClipboard();
         let r = SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(files.0)));
+        if r.is_err() {
+            let _ = GlobalFree(Some(files));
+        }
         let fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
-        let _ = SetClipboardData(fmt, Some(HANDLE(effect.0)));
+        if SetClipboardData(fmt, Some(HANDLE(effect.0))).is_err() {
+            let _ = GlobalFree(Some(effect));
+        }
         if let Some((png, dib)) = image {
             if let Ok(g) = global_bytes(&png) {
-                let _ = SetClipboardData(RegisterClipboardFormatW(w!("PNG")), Some(HANDLE(g.0)));
+                if SetClipboardData(RegisterClipboardFormatW(w!("PNG")), Some(HANDLE(g.0))).is_err() {
+                    let _ = GlobalFree(Some(g));
+                }
             }
             if let Ok(g) = global_bytes(&dib) {
-                let _ = SetClipboardData(17, Some(HANDLE(g.0))); // CF_DIBV5 (Windows en déduit CF_DIB et CF_BITMAP)
+                if SetClipboardData(17, Some(HANDLE(g.0))).is_err() {
+                    let _ = GlobalFree(Some(g));
+                }
             }
         }
         let _ = CloseClipboard();
@@ -438,8 +513,9 @@ fn watch_drag_hover(stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
     std::thread::spawn(move || {
-        use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
         use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+        let _com = ComGuard::mta();
         let mut last: isize = 0;
         let mut since = Instant::now();
         let mut raised: isize = 0;
@@ -469,7 +545,6 @@ fn watch_drag_hover(stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
                     } else if !anchor_done && anchor_since.elapsed() >= Duration::from_millis(450) {
                         anchor_done = true;
                         if auto.is_none() {
-                            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                             auto = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
                         }
                         if let Some(target) = auto.as_ref().and_then(|a| taskbar_button_window(a, pt)) {
@@ -558,9 +633,9 @@ fn url_to_path(url: &str) -> Option<String> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() + 0 && i + 2 <= bytes.len() - 1 + 0 {
-            if let Ok(v) = u8::from_str_radix(&path[i + 1..i + 3], 16) {
-                out.push(v);
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
                 i += 3;
                 continue;
             }
@@ -608,7 +683,7 @@ pub fn watch_explorer_windows(tx: std::sync::mpsc::Sender<isize>) {
             return;
         }
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -700,9 +775,9 @@ pub fn wic_decode(path: &str) -> Result<(u32, u32, Vec<u8>, u16)> {
     use windows::Win32::Foundation::GENERIC_READ;
     use windows::Win32::Graphics::Imaging::*;
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    let _com = ComGuard::mta();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let decoder = factory.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
         let frame = decoder.GetFrame(0)?;
@@ -725,13 +800,12 @@ pub fn wic_decode(path: &str) -> Result<(u32, u32, Vec<u8>, u16)> {
 
 /* ---------------- Miniatures Windows ---------------- */
 
-/// Miniature (ou icône) d'un fichier via le moteur de Windows, encodée en PNG.
-pub fn thumbnail_png(path: &str, size: i32, thumb_only: bool, cache_only: bool) -> Result<Vec<u8>> {
+/// Miniature (ou icône) d'un fichier via le moteur de Windows : JPEG q85 si opaque (beaucoup plus léger/rapide), PNG RGBA sinon.
+pub fn thumbnail_encoded(path: &str, size: i32, thumb_only: bool, cache_only: bool) -> Result<(Vec<u8>, &'static str)> {
     use windows::Win32::Foundation::SIZE;
     use windows::Win32::Graphics::Gdi::DeleteObject;
-    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    let _com = ComGuard::mta();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
         let mut flags = SIIGBF_BIGGERSIZEOK;
         if thumb_only {
@@ -751,10 +825,16 @@ pub fn thumbnail_png(path: &str, size: i32, thumb_only: bool, cache_only: bool) 
                 r => break r?,
             }
         };
-        let png = bitmap_to_png(hbmp);
+        let encoded = bitmap_to_encoded(hbmp);
         let _ = DeleteObject(hbmp.into());
-        png
+        encoded
     }
+}
+
+/// Miniature (ou icône) encodée en PNG (compatibilité).
+#[allow(dead_code)]
+pub fn thumbnail_png(path: &str, size: i32, thumb_only: bool, cache_only: bool) -> Result<Vec<u8>> {
+    thumbnail_encoded(path, size, thumb_only, cache_only).map(|(b, _)| b)
 }
 
 /// Miniature Windows d'une image ou d'une vidéo, en pixels RVB (recherche par description, vision.rs).
@@ -762,9 +842,8 @@ pub fn thumbnail_png(path: &str, size: i32, thumb_only: bool, cache_only: bool) 
 pub fn thumbnail_rgb(path: &str, size: i32, cache_only: bool) -> Result<(u32, u32, Vec<u8>)> {
     use windows::Win32::Foundation::SIZE;
     use windows::Win32::Graphics::Gdi::*;
-    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    let _com = ComGuard::mta();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
         let mut flags = SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY;
         if cache_only {
@@ -847,7 +926,10 @@ pub fn foreground_is_fullscreen() -> bool {
     }
 }
 
-unsafe fn bitmap_to_png(hbmp: windows::Win32::Graphics::Gdi::HBITMAP) -> Result<Vec<u8>> {
+unsafe fn bitmap_to_encoded(hbmp: windows::Win32::Graphics::Gdi::HBITMAP) -> Result<(Vec<u8>, &'static str)> {
+    use image::codecs::jpeg::JpegEncoder;
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::{ExtendedColorType, ImageEncoder};
     use windows::Win32::Graphics::Gdi::*;
     let mut bm = BITMAP::default();
     GetObjectW(hbmp.into(), std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _));
@@ -874,13 +956,34 @@ unsafe fn bitmap_to_png(hbmp: windows::Win32::Graphics::Gdi::HBITMAP) -> Result<
     if lines == 0 {
         return Err(E_FAIL.into());
     }
-    // BGRA (alpha prémultiplié) -> RGBA
-    let has_alpha = buf.chunks_exact(4).any(|p| p[3] != 0);
+    // Une vraie transparence existe seulement s'il y a au moins un pixel transparent ET un pixel non nul
+    let mut any_nonzero_a = false;
+    let mut any_partial_a = false;
+    for p in buf.chunks_exact(4) {
+        let a = p[3];
+        if a != 0 { any_nonzero_a = true; }
+        if a != 255 { any_partial_a = true; }
+        if any_nonzero_a && any_partial_a { break; }
+    }
+    let real_alpha = any_nonzero_a && any_partial_a;
+    if !real_alpha {
+        // Image opaque (photo, miniature vidéo…) : RGB8 → JPEG q85 (3–6× plus léger et 2–3× plus rapide que PNG RGBA)
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for p in buf.chunks_exact(4) {
+            rgb.push(p[2]);
+            rgb.push(p[1]);
+            rgb.push(p[0]);
+        }
+        let mut out = Vec::new();
+        JpegEncoder::new_with_quality(&mut out, 85)
+            .write_image(&rgb, w as u32, h as u32, ExtendedColorType::Rgb8)
+            .map_err(|_| windows::core::Error::from(E_FAIL))?;
+        return Ok((out, "image/jpeg"));
+    }
+    // BGRA (alpha prémultiplié) -> RGBA → PNG rapide
     for p in buf.chunks_exact_mut(4) {
         p.swap(0, 2);
-        if !has_alpha {
-            p[3] = 255;
-        } else if p[3] > 0 && p[3] < 255 {
+        if p[3] > 0 && p[3] < 255 {
             let a = p[3] as u32;
             for c in &mut p[..3] {
                 *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
@@ -888,15 +991,10 @@ unsafe fn bitmap_to_png(hbmp: windows::Win32::Graphics::Gdi::HBITMAP) -> Result<
         }
     }
     let mut out = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.set_compression(png::Compression::Fast);
-        let mut writer = enc.write_header().map_err(|_| windows::core::Error::from(E_FAIL))?;
-        writer.write_image_data(&buf).map_err(|_| windows::core::Error::from(E_FAIL))?;
-    }
-    Ok(out)
+    PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::NoFilter)
+        .write_image(&buf, w as u32, h as u32, ExtendedColorType::Rgba8)
+        .map_err(|_| windows::core::Error::from(E_FAIL))?;
+    Ok((out, "image/png"))
 }
 
 /* ---------------- Aperçu natif (Word, Excel, PowerPoint...) ---------------- */
@@ -1089,12 +1187,11 @@ pub fn set_wallpaper(path: &str) -> Result<()> {
 /// vidéo de téléphone (`System.Media.DateEncoded`). Vue « Photos » et colonne « Prise de vue » (1.23.0).
 pub fn date_taken(path: &str) -> Option<u64> {
     use windows::Win32::Storage::EnhancedStorage::{PKEY_Media_DateEncoded, PKEY_Photo_DateTaken};
-    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
     use windows::Win32::System::Com::StructuredStorage::PropVariantToFileTime;
     use windows::Win32::System::Variant::PSTF_UTC;
     use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreFromParsingName, GPS_DEFAULT};
+    let _com = ComGuard::mta();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let store: IPropertyStore = SHGetPropertyStoreFromParsingName(&HSTRING::from(path), None, GPS_DEFAULT).ok()?;
         for key in [PKEY_Photo_DateTaken, PKEY_Media_DateEncoded] {
             let Ok(v) = store.GetValue(&key) else { continue };
@@ -1113,11 +1210,24 @@ pub fn date_taken(path: &str) -> Option<u64> {
     }
 }
 
+/// Durée d'une vidéo / piste audio en secondes via le magasin de propriétés Windows (`PKEY_Media_Duration`, unités 100 ns).
+pub fn media_duration_secs(path: &str) -> Option<f64> {
+    use windows::Win32::Storage::EnhancedStorage::PKEY_Media_Duration;
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreFromParsingName, GPS_DEFAULT};
+    let _com = ComGuard::mta();
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreFromParsingName(&HSTRING::from(path), None, GPS_DEFAULT).ok()?;
+        let v = store.GetValue(&PKEY_Media_Duration).ok()?;
+        let ticks = u64::try_from(&v).ok()?;
+        (ticks > 0).then(|| ticks as f64 / 10_000_000.0)
+    }
+}
+
 /// Propriétés lues par Windows (durée, résolution, images/s, débit, codec, appareil photo...).
 pub fn media_props(path: &str) -> Result<Vec<(String, String)>> {
     use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::Storage::EnhancedStorage::*;
-    use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
+    use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PSFormatForDisplayAlloc, SHGetPropertyStoreFromParsingName, GPS_DEFAULT, PDFF_DEFAULT};
     let keys: [(&str, PROPERTYKEY); 16] = [
         ("Durée", PKEY_Media_Duration),
@@ -1137,8 +1247,8 @@ pub fn media_props(path: &str) -> Result<Vec<(String, String)>> {
         ("Prise de vue", PKEY_Photo_DateTaken),
         ("Dimensions", PKEY_Image_Dimensions),
     ];
+    let _com = ComGuard::mta();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let store: IPropertyStore = SHGetPropertyStoreFromParsingName(&HSTRING::from(path), None, GPS_DEFAULT)?;
         let mut out = Vec::new();
         for (label, key) in keys {
@@ -1244,7 +1354,7 @@ pub fn start_hotkeys(on_key: impl Fn(u8, isize) + Send + 'static) {
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE); // crée la file de messages du fil
         HOTKEY_THREAD.store(GetCurrentThreadId(), std::sync::atomic::Ordering::Relaxed);
         let mut on = false;
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             match msg.message {
                 WM_HOTKEY => {
                     let fg = GetForegroundWindow();
@@ -1674,9 +1784,9 @@ mod tests {
 
 /// Crée un raccourci Windows `lnk` vers `target` (fichier, dossier ou lecteur).
 pub fn create_shortcut(target: &str, lnk: &str) -> Result<()> {
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+    use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER};
+    let _com = ComGuard::mta();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         link.SetPath(&HSTRING::from(target))?;
         if let Some(dir) = std::path::Path::new(target).parent() {

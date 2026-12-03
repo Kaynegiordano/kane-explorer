@@ -31,10 +31,11 @@ fn has_engine(dir: &Path) -> bool {
         && dir.join("models/realesrgan-x4plus-anime.param").is_file()
 }
 
-/// Dossier du moteur : le nôtre, sinon celui que KaneClip a déjà téléchargé.
+/// Dossier du moteur : le nôtre, sinon celui que KaneApp / KaneClip a déjà téléchargé.
 pub fn engine_dir(own: &Path) -> Option<PathBuf> {
     let mut dirs = vec![own.to_path_buf()];
     if let Some(roaming) = dirs::config_dir() {
+        dirs.push(roaming.join("KaneApp").join("tools").join("realesrgan"));
         dirs.push(roaming.join("KaneClip").join("tools").join("realesrgan"));
     }
     dirs.into_iter().find(|d| has_engine(d))

@@ -38,7 +38,7 @@ function renderRulesBadge() {
     b.onclick = () => openRules();
     $('status-extra')?.before(b);
   }
-  const n = tab && tab.path !== HOME && !tab.virtual && !tab.trash ? rulesHere().filter((r) => r.on).length : 0;
+  const n = tab && tab.path !== HOME && !tab.virtual && !tab.trash && !tab.net ? rulesHere().filter((r) => r.on).length : 0;
   b.hidden = !n;
   b.textContent = n ? `⚡ ${plural(n, 'règle')}` : '';
 }
@@ -56,7 +56,7 @@ function ruleLine(r) {
 }
 
 async function openRules(folder = tab.path) {
-  if (!folder || folder === HOME || tab.virtual || tab.trash) return;
+  if (!folder || folder === HOME || tab.virtual || tab.trash || tab.net) return;
   await loadRules();
   const draw = () => {
     const list = rulesHere(folder);

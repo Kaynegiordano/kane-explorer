@@ -83,8 +83,10 @@ let palIndexTimer = 0, palIndexSeq = 0;
         alt: () => navigate(parentOf(e.path) || HOME, { select: e.path }),
       }));
       if (r.total > rows.length) rows.push({ group: 'Sur le PC', label: `Voir les ${r.total.toLocaleString('fr-FR')} résultats`, hint: `« ${q} »`, run: () => deepSearchPC(q) });
+      const cur = pal.items[pal.sel];
       const keep = pal.items.filter((x) => x.group !== 'Sur le PC' && x.group !== 'Dossier du PC');
       pal.items = [...keep.slice(0, 12), ...rows, ...keep.slice(12)];
+      if (cur) { const idx = pal.items.indexOf(cur); if (idx >= 0) pal.sel = idx; }
       paletteRender();
     }, 90);
   };

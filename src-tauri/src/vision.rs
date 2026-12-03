@@ -521,19 +521,28 @@ fn text_embedding(dir: &Path, query: &str) -> Result<Vec<f32>, String> {
             .map_err(|e| format!("Modèle de texte illisible : {e}"))?;
         let tok = Tokenizer::load(&model_dir(dir).join("tokenizer.json"))?;
         *guard = Some(TextEngine { session, tok });
-        std::thread::spawn(|| loop {
-            std::thread::sleep(Duration::from_secs(30));
-            if now_secs().saturating_sub(LAST_SEARCH.load(Ordering::SeqCst)) > 300 {
-                *text_engine().lock().unwrap() = None;
-                return;
-            }
-        });
+        static REAPER_ON: AtomicBool = AtomicBool::new(false);
+        if !REAPER_ON.swap(true, Ordering::SeqCst) {
+            std::thread::spawn(|| loop {
+                std::thread::sleep(Duration::from_secs(30));
+                if now_secs().saturating_sub(LAST_SEARCH.load(Ordering::SeqCst)) > 300 {
+                    if let Ok(mut g) = text_engine().lock() {
+                        *g = None;
+                    }
+                    REAPER_ON.store(false, Ordering::SeqCst);
+                    return;
+                }
+            });
+        }
     }
-    let eng = guard.as_mut().unwrap();
+    let eng = guard.as_mut().ok_or("Moteur texte indisponible")?;
     let ids = eng.tok.encode(query);
     let input = ort::value::Tensor::from_array((vec![1i64, TEXT_LEN as i64], ids)).map_err(|e| e.to_string())?;
     let out = eng.session.run(ort::inputs!["input_ids" => input]).map_err(|e| e.to_string())?;
     let (_, data) = out["pooler_output"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
+    if data.len() < DIM {
+        return Err("Sortie du modèle texte incomplète".into());
+    }
     Ok(normalized(&data[..DIM]))
 }
 
@@ -590,6 +599,9 @@ fn scan(folders: &[String], skipped: &HashSet<String>) -> Vec<Todo> {
         let Ok(rd) = fs::read_dir(&d) else { continue };
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
+            if e.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
+                continue;
+            }
             let Ok(m) = e.metadata() else { continue };
             if m.is_dir() {
                 if !name.starts_with('.') && !name.starts_with('$') && !name.eq_ignore_ascii_case("node_modules") {
@@ -821,8 +833,8 @@ fn encode_store(w: &mut impl Write, entries: &[Entry]) -> std::io::Result<()> {
             w.write_all(&e.mtime.to_le_bytes())?;
             w.write_all(&e.size.to_le_bytes())?;
             w.write_all(&e.scale.to_le_bytes())?;
-            let bytes: Vec<u8> = e.q.iter().map(|&x| x as u8).collect();
-            w.write_all(&bytes)?;
+            let bytes = unsafe { std::slice::from_raw_parts(e.q.as_ptr() as *const u8, e.q.len()) };
+            w.write_all(bytes)?;
         }
         w.flush()?;
     }
@@ -874,34 +886,72 @@ fn load_store(path: &Path) -> (Vec<Entry>, HashMap<String, usize>) {
 
 /* ---------------- Recherche ---------------- */
 
+fn under_lc(path: &str, folder_lc: &str) -> bool {
+    if path.is_ascii() && folder_lc.is_ascii() {
+        let pb = path.as_bytes();
+        let fb = folder_lc.as_bytes();
+        return pb.len() > fb.len() && pb[fb.len()] == b'\\' && pb[..fb.len()].eq_ignore_ascii_case(fb);
+    }
+    let p = path.to_lowercase();
+    p.starts_with(folder_lc) && p[folder_lc.len()..].starts_with('\\')
+}
+
+#[cfg(test)]
 fn under(path: &str, folder: &str) -> bool {
-    let (p, f) = (path.to_lowercase(), folder.to_lowercase());
-    let f = f.trim_end_matches('\\');
-    p.starts_with(f) && p[f.len()..].starts_with('\\')
+    under_lc(path, folder.to_lowercase().trim_end_matches('\\'))
 }
 
 /// Images classées par ressemblance avec `v` (empreinte normalisée) : (chemin, score), meilleures d'abord.
 /// Seules celles qui ressemblent assez sont gardées : au-dessus d'un plancher, et à moins de `margin` de la meilleure
 /// (réglé sur 675 images de D:\Wlop : au-delà, les résultats ne montrent plus ce qui est décrit).
 fn rank(v: &[f32], max: usize, within: Option<&str>, exclude: Option<&str>, floor: f32, margin: f32) -> Vec<(String, f32)> {
+    let within_lc = within.map(|w| w.to_lowercase().trim_end_matches('\\').to_string());
     let l = live().lock().unwrap();
-    let mut scored: Vec<(f32, usize)> = l
-        .entries
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| within.is_none_or(|w| under(&e.path, w)) && exclude.is_none_or(|x| !e.path.eq_ignore_ascii_case(x)))
-        .map(|(i, e)| {
+    let entries = &l.entries;
+    let score_slice = |slice: &[Entry], base: usize| -> Vec<(f32, usize)> {
+        let mut out = Vec::new();
+        for (off, e) in slice.iter().enumerate() {
+            if within_lc.as_deref().is_some_and(|w| !under_lc(&e.path, w)) {
+                continue;
+            }
+            if exclude.is_some_and(|x| e.path.eq_ignore_ascii_case(x)) {
+                continue;
+            }
             let dot: f32 = e.q.iter().zip(v).map(|(&a, &b)| a as f32 * b).sum();
-            (dot * e.scale, i)
+            let s = dot * e.scale;
+            if s >= floor {
+                out.push((s, base + off));
+            }
+        }
+        out
+    };
+    let mut scored: Vec<(f32, usize)> = if entries.len() > 2000 {
+        let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8);
+        let chunk = entries.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = entries
+                .chunks(chunk)
+                .enumerate()
+                .map(|(k, sl)| s.spawn(move || score_slice(sl, k * chunk)))
+                .collect();
+            let mut all = Vec::new();
+            for h in handles {
+                if let Ok(mut part) = h.join() {
+                    all.append(&mut part);
+                }
+            }
+            all
         })
-        .collect();
+    } else {
+        score_slice(entries, 0)
+    };
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
     let best = scored.first().map(|s| s.0).unwrap_or(0.0);
     scored
         .into_iter()
         .take_while(|(s, _)| *s >= floor && *s >= best - margin)
         .take(max)
-        .map(|(s, i)| (l.entries[i].path.clone(), s))
+        .map(|(s, i)| (entries[i].path.clone(), s))
         .collect()
 }
 

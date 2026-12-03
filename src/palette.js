@@ -78,9 +78,20 @@ function openSessionsManager() {
 $('tabbar').addEventListener('contextmenu', (ev) => {
   if (ev.target.closest('input')) return;
   ev.preventDefault();
+  const tabEl = ev.target.closest('.tab');
+  const t = tabEl ? tabs.find((x) => x.id === +tabEl.dataset.id) : null;
+  const tabActions = t ? [
+    { label: 'Dupliquer l’onglet', run: () => newTab(t.path, { activate: true }) },
+    ...(typeof dual !== 'undefined' && dual.on ? [{ label: 'Ouvrir dans l’autre panneau', run: () => { const p = t.path; activatePane(otherPane()); navigate(p); } }] : []),
+    { label: 'Fermer l’onglet', kbd: 'Ctrl+W', run: () => closeTab(t) },
+    ...(tabs.length > 1 ? [{ label: 'Fermer les autres onglets', run: () => { for (const x of [...tabs]) if (x !== t) closeTab(x); } }] : []),
+    ...(typeof closedTabs !== 'undefined' && closedTabs.length ? [{ label: 'Rouvrir l’onglet fermé', kbd: 'Ctrl+Maj+T', run: reopenClosedTab }] : []),
+    '-',
+  ] : (typeof closedTabs !== 'undefined' && closedTabs.length ? [{ label: 'Rouvrir l’onglet fermé', kbd: 'Ctrl+Maj+T', run: reopenClosedTab }, '-'] : []);
   showMenu(ev.clientX, ev.clientY, [
+    ...tabActions,
     { label: 'Enregistrer les onglets comme session…', run: saveSession },
-    ...kSessions.slice(0, 8).map((s) => ({ label: `Ouvrir la session « ${s.name} »`, run: () => openSession(s) })),
+    ...kSessions.slice(0, 8).map((s) => ({ label: `Ouvrir la session « ${esc(s.name)} »`, run: () => openSession(s) })),
     '-',
     { label: 'Gérer les sessions…', run: openSessionsManager },
   ]);
@@ -123,9 +134,14 @@ function paletteCommands() {
   const list = [
     c('Nouvel onglet', () => newTab(), { kbd: 'Ctrl+T' }),
     c('Fermer l’onglet', () => closeTab(tab), { kbd: 'Ctrl+W' }),
+    ...(typeof closedTabs !== 'undefined' && closedTabs.length ? [c('Rouvrir l’onglet fermé', reopenClosedTab, { kbd: 'Ctrl+Maj+T' })] : []),
     c('Onglet suivant', () => cycleTab(1), { kbd: 'Ctrl+Tab' }),
     c('Nouvelle fenêtre', () => winCall('new_window', { path: home ? '::home' : tab.path }), { kbd: 'Ctrl+N' }),
+    ...(typeof toggleDual === 'function' ? [c(typeof dual !== 'undefined' && dual.on ? 'Fermer le double panneau' : 'Double panneau', toggleDual, { kbd: 'Ctrl+Maj+D', keywords: 'split cote a cote deux panneaux' })] : []),
     c('Aller à l’accueil', () => navigate(HOME)),
+    c('Aller à la Corbeille', () => navigate(TRASH), { keywords: 'supprime restaurer vider' }),
+    c('Aller au Réseau (PC et NAS)', () => navigate(NETWORK), { keywords: 'nas smb partage serveur' }),
+    ...(typeof openCopyHistory === 'function' ? [c('Historique des transferts', openCopyHistory, { keywords: 'copie deplacement journal' })] : []),
     c('Dossier précédent', goBack, { kbd: 'Alt+←' }),
     c('Dossier suivant', goForward, { kbd: 'Alt+→' }),
     c('Dossier parent', goUp, { kbd: 'Alt+↑' }),
@@ -146,11 +162,15 @@ function paletteCommands() {
     c('Aide de la recherche (type:, size:, note:…)', openSearchHelp),
   ];
   if (tab.virtual) list.push(c('Extraire toute l’archive', () => extractVirtual([]), { keywords: 'zip dézipper décompresser' }));
-  if (!home && !tab.virtual) {
+  if (!home && !tab.virtual && !tab.trash && !tab.net) {
     list.push(
       c('Nouveau dossier', doNewFolder, { kbd: 'Ctrl+Maj+N' }),
       c('Nouveau fichier…', newFile),
       c('Ranger ce dossier…', openOrganize, { keywords: 'trier classer date type' }),
+      ...(typeof openRules === 'function' ? [c('Règles automatiques de ce dossier…', () => openRules(tab.path), { keywords: 'auto heic trier debloquer' })] : []),
+      ...(typeof photoView === 'function' ? [c('Vue Photos (grille par mois)', photoView, { keywords: 'galerie images date prise vue' })] : []),
+      ...(typeof dual !== 'undefined' && dual.on && typeof compareFolders === 'function' && otherPane()?.tab && !otherPane().tab.net && !otherPane().tab.trash && !otherPane().tab.virtual && otherPane().tab.path !== HOME && !samePath(otherPane().tab.path, tab.path)
+        ? [c('Comparer les deux panneaux', () => compareFolders(dual.panes[0].tab.path, dual.panes[1].tab.path), { keywords: 'diff synchronisation dossier' })] : []),
       c('Sélectionner tout', () => { tab.items.forEach((e) => tab.selected.add(e.path)); paintSelection(); }, { kbd: 'Ctrl+A' }),
       c('Copier le chemin du dossier', () => copyPaths([tab.path])),
       c('Ouvrir dans le Terminal', () => openTerminal(), { keywords: 'powershell cmd' }),

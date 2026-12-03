@@ -120,7 +120,7 @@ function afterLoad(t, isRefresh = false) {
   t.promptsRaw = null;
   t.aiFacets = null;
   t.previews = undefined; // aperçus des sous-dossiers (grille), lus à la demande : studio.js
-  if (t.path === HOME || t.virtual || t.trash) { t.sub = null; if (t.virtual || t.trash) { t.info = null; t.git = null; } return; }
+  if (t.path === HOME || t.virtual || t.trash || (t.net && !t.deep)) { t.sub = null; if (t.virtual || t.trash || t.net) { t.info = null; t.git = null; } return; }
   const path = t.path;
   const still = () => t.path === path;
   if (t.entries.some((e) => e.is_dir)) {
@@ -837,6 +837,7 @@ els.content.addEventListener('contextmenu', (ev) => {
   const card = ev.target.closest('.card');
   if (!card || ev.shiftKey) return;
   const p = card.dataset.path;
+  if (p === NETWORK || p === TRASH) return;
   const pinned = isPinned(p);
   setTimeout(() => {
     els.menu.insertAdjacentHTML('beforeend',
@@ -854,23 +855,28 @@ els.content.addEventListener('contextmenu', (ev) => {
 /* ---------------- Survol dans la grille : vidéos et GIF ---------------- */
 
 let hoverState = null;
+let hoverTimer = 0;
 
 function startHover(tile) {
   const e = tab.items[+tile.dataset.i];
   const img = tile.querySelector('img.thumb');
   if (!e || !img || isCloudOnly(e)) return; // fichier OneDrive non téléchargé : on ne le lit pas
   if (VIDEO_VIEW.has(e.ext)) {
-    // Survol = défilement de la vidéo selon la position de la souris
-    const v = document.createElement('video');
-    v.className = 'thumb';
-    v.muted = true;
-    v.preload = 'auto';
-    v.playsInline = true;
-    v.src = convertFileSrc(e.path);
-    hoverState = { tile, img, v, seeking: false };
-    v.onloadeddata = () => { if (hoverState?.v === v && img.isConnected) img.replaceWith(v); };
-    v.onseeked = () => { if (hoverState?.v === v) hoverState.seeking = false; };
-    tile.addEventListener('pointermove', scrubHover);
+    // Délai 220 ms pour éviter une rafale de décodages vidéo quand la souris balaie la grille
+    hoverTimer = setTimeout(() => {
+      hoverTimer = 0;
+      if (!tile.isConnected || !img.isConnected || prefs.view !== 'grid') return;
+      const v = document.createElement('video');
+      v.className = 'thumb';
+      v.muted = true;
+      v.preload = 'auto';
+      v.playsInline = true;
+      v.src = convertFileSrc(e.path);
+      hoverState = { tile, img, v, seeking: false };
+      v.onloadeddata = () => { if (hoverState?.v === v && img.isConnected) img.replaceWith(v); };
+      v.onseeked = () => { if (hoverState?.v === v) hoverState.seeking = false; };
+      tile.addEventListener('pointermove', scrubHover);
+    }, 220);
     return;
   }
   const anim = img.dataset.anim || (e.ext === 'gif' ? convertFileSrc(e.path) : null);
@@ -888,6 +894,8 @@ function scrubHover(ev) {
 }
 
 function endHover() {
+  clearTimeout(hoverTimer);
+  hoverTimer = 0;
   const h = hoverState;
   if (!h) return;
   hoverState = null;
@@ -1970,9 +1978,13 @@ window.__TAURI__.event.listen('drives-changed', async () => {
 const myLabel = window.__TAURI__.window.getCurrentWindow().label;
 const WIN_KEY = 'kane.win.';
 
+let lastWinPub = { path: '', title: '', t: 0 };
 /** Chaque fenêtre publie son dossier courant (stockage partagé entre fenêtres Kane). */
 function publishWindow() {
-  try { localStorage.setItem(WIN_KEY + myLabel, JSON.stringify({ path: tab.path, title: tabTitle(tab), t: Date.now() })); }
+  const path = tab.path, title = tabTitle(tab), now = Date.now();
+  if (path === lastWinPub.path && title === lastWinPub.title && now - lastWinPub.t < 12000) return;
+  lastWinPub = { path, title, t: now };
+  try { localStorage.setItem(WIN_KEY + myLabel, JSON.stringify(lastWinPub)); }
   catch { /* stockage indisponible */ }
 }
 window.addEventListener('beforeunload', () => { try { localStorage.removeItem(WIN_KEY + myLabel); } catch { /* ignoré */ } });
@@ -2240,6 +2252,7 @@ function copyHistory() {
 }
 
 window.__TAURI__.event.listen('copy-history', ({ payload }) => {
+  if (!isMainWindow) return;
   try {
     const history = [{ ...payload, time: Date.now() }, ...copyHistory()].slice(0, 15);
     while (history.length > 1 && JSON.stringify(history).length > 900000) history.pop();
@@ -2258,6 +2271,9 @@ function openCopyHistory() {
       ${!entry.move && entry.pending?.length ? `<button class="btn" data-retry="${i}">Relancer ${entry.pending.length} copie(s) restante(s)</button>` : ''}
     </article>`).join('') : '<p>Aucun transfert enregistré.</p>'}</div>
     <div class="foot"><span></span><button class="btn primary" data-r="1">Fermer</button></div>`);
+  modalBox.onclick = (ev) => {
+    if (ev.target.closest('[data-r]')) { closeModal(true); return; }
+  };
   for (const button of modalBox.querySelectorAll('[data-retry]')) button.onclick = async () => {
     const entry = history[Number(button.dataset.retry)];
     button.disabled = true;
@@ -2272,7 +2288,10 @@ function featuresInit() {
   invoke('drop_guard').then((r) => { winTemp = String(r?.temp || '').toLowerCase(); }).catch(() => {});
   els.search.placeholder = 'Rechercher… (type:image note:4 p:prompt)';
   $('btn-options').insertAdjacentHTML('beforebegin', '<button class="nav-item update-btn" id="update-btn" hidden></button>');
-  $('btn-options').insertAdjacentHTML('beforebegin', '<button class="nav-item" id="copy-history-btn" type="button">Historique des transferts</button>');
+  $('btn-options').insertAdjacentHTML('beforebegin',
+    '<button class="nav-item" id="copy-history-btn" type="button" title="Historique des transferts">' +
+    '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>' +
+    '<span>Historique des transferts</span></button>');
   $('copy-history-btn').onclick = openCopyHistory;
   $('update-btn').onclick = () => installUpdate(); // (sans l'évènement en argument : il passait pour « sans confirmation »)
   // Vérification discrète des mises à jour (fenêtre principale, puis toutes les 6 h)

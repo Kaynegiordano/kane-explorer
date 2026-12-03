@@ -344,7 +344,9 @@ $('nav-drives').addEventListener('contextmenu', (ev) => {
   ev.preventDefault();
   ev.stopPropagation();
   const p = b.dataset.path;
+  const remote = shared.drives.find((d) => d.remote && samePath(d.path, p));
   showMenu(ev.clientX, ev.clientY, [
+    ...(remote ? [{ label: 'Déconnecter le lecteur réseau', run: () => netDisconnect(remote) }, '-'] : []),
     { label: 'Ouvrir dans un nouvel onglet', run: () => newTab(p, { activate: false }) },
     { label: 'Ouvrir dans le Terminal', run: () => openTerminal(p) },
     { label: isPinned(p) ? 'Désépingler' : 'Épingler dans la barre latérale', run: () => (isPinned(p) ? unpinFolder(p) : pinFolder(p)) },

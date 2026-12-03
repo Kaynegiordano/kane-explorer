@@ -100,13 +100,13 @@ struct JobState {
     children: Mutex<Vec<Child>>,
 }
 
-fn jobs() -> &'static Mutex<HashMap<u32, Arc<JobState>>> {
-    static J: OnceLock<Mutex<HashMap<u32, Arc<JobState>>>> = OnceLock::new();
+fn jobs() -> &'static Mutex<HashMap<u64, Arc<JobState>>> {
+    static J: OnceLock<Mutex<HashMap<u64, Arc<JobState>>>> = OnceLock::new();
     J.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Arrête un travail en cours (tue ses processus 7-Zip).
-pub fn cancel(job: u32) {
+pub fn cancel(job: u64) {
     let state = jobs().lock().ok().and_then(|m| m.get(&job).cloned());
     if let Some(s) = state {
         s.cancelled.store(true, Ordering::Relaxed);
@@ -200,7 +200,7 @@ fn read_stream(mut r: impl Read, tx: Option<mpsc::Sender<(u32, String)>>, keep: 
     kept
 }
 
-fn run(job: u32, stages: Vec<Stage>, on_progress: &mut dyn FnMut(u32, &str)) -> Result<RunResult, String> {
+fn run(job: u64, stages: Vec<Stage>, on_progress: &mut dyn FnMut(u32, &str)) -> Result<RunResult, String> {
     let state = Arc::new(JobState::default());
     if let Ok(mut m) = jobs().lock() {
         m.insert(job, state.clone());
@@ -223,7 +223,19 @@ fn run_inner(state: &Arc<JobState>, stages: Vec<Stage>, on_progress: &mut dyn Fn
         if let Some(s) = prev.take() {
             c.stdin(Stdio::from(s));
         }
-        let mut child = c.spawn().map_err(|e| format!("7-Zip n'a pas pu démarrer ({e})"))?;
+        let mut child = match c.spawn() {
+            Ok(ch) => ch,
+            Err(e) => {
+                // Tue et attend toute étape précédente déjà lancée (ex. tube .tar.gz) pour éviter un processus orphelin
+                if let Ok(mut chs) = state.children.lock() {
+                    for prev_child in chs.iter_mut() {
+                        let _ = prev_child.kill();
+                        let _ = prev_child.wait();
+                    }
+                }
+                return Err(format!("7-Zip n'a pas pu démarrer ({e})"));
+            }
+        };
         let so = child.stdout.take();
         let se = child.stderr.take();
         match st.out {
@@ -434,7 +446,7 @@ fn oem_zips() -> &'static Mutex<HashMap<String, (String, bool)>> {
 }
 
 /// Ce zip doit-il être lu en page de codes OEM ? (mémorisé ; sinon une liste rapide du répertoire central suffit)
-fn zip_needs_oem(job: u32, archive: &str, pw: Option<&str>) -> bool {
+fn zip_needs_oem(job: u64, archive: &str, pw: Option<&str>) -> bool {
     if !is_zip(archive) {
         return false;
     }
@@ -448,7 +460,7 @@ fn zip_needs_oem(job: u32, archive: &str, pw: Option<&str>) -> bool {
     oem_zips().lock().ok().and_then(|m| m.get(&key).map(|(_, o)| *o)).unwrap_or(false)
 }
 
-pub fn list(job: u32, archive: &str, pw: Option<&str>) -> Result<ArchList, String> {
+pub fn list(job: u64, archive: &str, pw: Option<&str>) -> Result<ArchList, String> {
     let first = list_raw(job, archive, pw, false)?;
     let oem = is_zip(archive) && has_raw_bytes(&first.entries);
     let result = if oem { list_raw(job, archive, pw, true).unwrap_or(first) } else { first };
@@ -460,7 +472,7 @@ pub fn list(job: u32, archive: &str, pw: Option<&str>) -> Result<ArchList, Strin
     Ok(result)
 }
 
-fn list_raw(job: u32, archive: &str, pw: Option<&str>, oem: bool) -> Result<ArchList, String> {
+fn list_raw(job: u64, archive: &str, pw: Option<&str>, oem: bool) -> Result<ArchList, String> {
     let stages = if compound_tar(archive) {
         let mut a = cmd("x", Pw::Try(pw))?;
         a.args(["-so", "-bsp0"]).arg(archive);
@@ -498,8 +510,10 @@ fn list_raw(job: u32, archive: &str, pw: Option<&str>, oem: bool) -> Result<Arch
 struct ListFile(PathBuf);
 
 impl ListFile {
-    fn new(job: u32, names: &[String]) -> Result<Self, String> {
-        let p = std::env::temp_dir().join(format!("kane-7z-{}-{job}.txt", std::process::id()));
+    fn new(job: u64, names: &[String]) -> Result<Self, String> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("kane-7z-{}-{job:x}-{seq}.txt", std::process::id()));
         let body: String = names.iter().map(|n| n.trim_end_matches('/').replace('/', "\\") + "\r\n").collect();
         std::fs::write(&p, body).map_err(|e| e.to_string())?;
         Ok(ListFile(p))
@@ -517,7 +531,7 @@ impl Drop for ListFile {
 
 /// Extrait des éléments (fichiers ou dossiers entiers ; tout si `names` est vide) dans `dest`, chemins conservés.
 /// Renvoie un avertissement si 7-Zip a signalé des problèmes non bloquants.
-pub fn extract(job: u32, archive: &str, names: &[String], dest: &str, pw: Option<&str>, progress: &mut dyn FnMut(u32, &str)) -> Result<Option<String>, String> {
+pub fn extract(job: u64, archive: &str, names: &[String], dest: &str, pw: Option<&str>, progress: &mut dyn FnMut(u32, &str)) -> Result<Option<String>, String> {
     std::fs::create_dir_all(dest).map_err(|e| format!("Impossible de créer « {dest} » : {e}"))?;
     let list = if names.is_empty() { None } else { Some(ListFile::new(job, names)?) };
     let out_dir = format!("-o{dest}");
@@ -571,7 +585,7 @@ fn temp_dir_for(archive: &str) -> PathBuf {
 const MARKER: &str = ".kane-utilise";
 
 /// Extrait en temporaire (ou réutilise ce qui l'est déjà) et renvoie le chemin réel de chaque élément.
-pub fn extract_temp(job: u32, archive: &str, names: &[String], pw: Option<&str>, progress: &mut dyn FnMut(u32, &str)) -> Result<Vec<String>, String> {
+pub fn extract_temp(job: u64, archive: &str, names: &[String], pw: Option<&str>, progress: &mut dyn FnMut(u32, &str)) -> Result<Vec<String>, String> {
     let dest = temp_dir_for(archive);
     std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
     let _ = std::fs::write(dest.join(MARKER), b""); // date de dernière utilisation (nettoyage)
@@ -672,7 +686,7 @@ pub fn finish_folder(staging_dir: &str, prefix: &str, name: &str) -> Result<Stri
 
 /// Compresse des éléments d'un même dossier en `out` (.zip ou .7z). Noms Unicode (UTF-8 dans les zip),
 /// fichiers ouverts en écriture acceptés (-ssw). Renvoie un avertissement si des fichiers n'ont pas pu être lus.
-pub fn create(job: u32, paths: &[String], out: &str, format: &str, progress: &mut dyn FnMut(u32, &str)) -> Result<Option<String>, String> {
+pub fn create(job: u64, paths: &[String], out: &str, format: &str, progress: &mut dyn FnMut(u32, &str)) -> Result<Option<String>, String> {
     let first = paths.first().ok_or("Rien à compresser")?;
     let parent = Path::new(first).parent().ok_or("Chemin invalide")?.to_path_buf();
     let mut names = Vec::with_capacity(paths.len());

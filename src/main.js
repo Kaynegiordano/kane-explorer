@@ -371,7 +371,7 @@ async function refresh(force = false) {
   t.selected = new Set([...t.selected].filter((p) => exists.has(p)));
   const focusPath = t.items[t.focus]?.path;
   const top = els.content.scrollTop;
-  render();
+  render(true);
   t.focus = focusPath ? t.items.findIndex((e) => e.path === focusPath) : -1;
   els.content.scrollTop = top;
   renderWindow(true);
@@ -435,7 +435,7 @@ function tabTitle(t) {
 function renderTabs() {
   els.tabs.innerHTML = tabs.map((t) =>
     `<div class="tab${t === tab ? ' active' : ''}" data-id="${t.id}" title="${esc(t.path === HOME ? 'Accueil' : t.path)}">` +
-    `${t.path === HOME ? ICON_HOME : ICON_FOLDER}<span class="title">${esc(tabTitle(t))}</span>` +
+    `${t.path === HOME ? ICON_HOME : t.path === NETWORK ? ICON_NETWORK : ICON_FOLDER}<span class="title">${esc(tabTitle(t))}</span>` +
     `<button class="close" data-close="${t.id}" title="Fermer (Ctrl+W)">${CLOSE}</button></div>`
   ).join('');
   document.title = `${tabTitle(tab)} – Kane Explorer`;
@@ -452,7 +452,7 @@ async function switchTab(t) {
   tab = t;
   els.search.value = t.filter;
   watchCurrent();
-  render();
+  render(true);
   els.content.scrollTop = t.scroll;
   renderWindow(true);
   saveTabs();
@@ -467,12 +467,23 @@ async function newTab(path = HOME, { activate = true } = {}) {
   else { saveTabs(); if (path !== HOME) navigate(path, { push: false, t }); }
 }
 
+const closedTabs = []; // historique pour Ctrl+Maj+T
+
 function closeTab(t) {
+  if (t?.path && t.path !== HOME) {
+    closedTabs.push(t.path);
+    if (closedTabs.length > 20) closedTabs.shift();
+  }
   if (tabs.length === 1) { navigate(HOME); return; }
   const i = tabs.indexOf(t);
   tabs.splice(i, 1);
   if (t === tab) { tab = null; switchTab(tabs[Math.min(i, tabs.length - 1)]); }
   else saveTabs();
+}
+
+function reopenClosedTab() {
+  const path = closedTabs.pop();
+  if (path) newTab(path, { activate: true });
 }
 
 function cycleTab(dir) {
@@ -656,22 +667,32 @@ function computeItems() {
 
 // Les réglages globaux restent les valeurs par défaut des dossiers sans réglage propre.
 const folderViewKey = (path) => path.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+let kFolderViewsCache = null;
 function folderViews() {
-  const saved = store.get('viewByFolder', {});
-  return saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
+  if (!kFolderViewsCache) {
+    const saved = store.get('viewByFolder', {});
+    kFolderViewsCache = saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
+  }
+  return kFolderViewsCache;
 }
 function syncFolderView() {
   const local = folderViews()[folderViewKey(tab.path)];
-  const v = local?.view ?? store.get('view', 'list');
+  const v = (tab?.deep?.vision && tab.entries?.length) ? 'grid' : (local?.view ?? store.get('view', 'list'));
   const d = local?.density ?? store.get('density', 'comfortable');
   const size = local?.iconSize ?? store.get('iconSize', 64);
-  prefs.view = v === 'grid' ? 'grid' : 'list';
-  prefs.density = d === 'compact' ? 'compact' : 'comfortable';
-  prefs.iconSize = [64, 96, 128, 192, 256].includes(size) ? size : 64;
-  applyLook();
+  const nextView = v === 'grid' ? 'grid' : 'list';
+  const nextDensity = d === 'compact' ? 'compact' : 'comfortable';
+  const nextSize = [64, 96, 128, 192, 256].includes(size) ? size : 64;
+  if (prefs.view !== nextView || prefs.density !== nextDensity || prefs.iconSize !== nextSize || !document.body.dataset.lookReady) {
+    prefs.view = nextView;
+    prefs.density = nextDensity;
+    prefs.iconSize = nextSize;
+    document.body.dataset.lookReady = '1';
+    applyLook();
+  }
 }
 function saveFolderView() {
-  if (tab.path === HOME) return;
+  if (tab.path === HOME || tab?.deep?.vision) return;
   const saved = folderViews(), key = folderViewKey(tab.path);
   delete saved[key]; // le dernier dossier réglé passe à la fin
   saved[key] = { view: prefs.view, density: prefs.density, iconSize: prefs.iconSize };
@@ -680,22 +701,23 @@ function saveFolderView() {
   store.set('viewByFolder', saved);
 }
 
-function render() {
+function render(deferWindow = false) {
   syncFolderView();
   if (tab.path === HOME) { tab.items = []; renderHome(); }
-  else { tab.items = computeItems(); applyGroups(); renderFiles(); ensureSortMeta(); } // regroupement : groups.js
+  else { tab.items = computeItems(); applyGroups(); renderFiles(true, deferWindow); ensureSortMeta(); } // regroupement : groups.js
   renderChrome();
   schedulePreview();
 }
 
 window.addEventListener('storage', (ev) => {
   if (ev.key !== 'kane.viewByFolder' || !tab) return;
+  kFolderViewsCache = null;
   try {
     const key = folderViewKey(tab.path);
     if (JSON.stringify(JSON.parse(ev.oldValue || '{}')?.[key]) === JSON.stringify(JSON.parse(ev.newValue || '{}')?.[key])) return;
   } catch { /* réglage illisible : revenir aux valeurs par défaut */ }
   const top = els.content.scrollTop;
-  render();
+  render(true);
   els.content.scrollTop = top;
   renderWindow(true);
 });
@@ -829,12 +851,15 @@ new ResizeObserver(() => {
   });
 }).observe(els.content);
 
-// Miniature / icône indisponible -> icône Kane classique
+// Miniature / icône indisponible -> icône SVG classique (sans reboucler sur une autre <img>)
 els.content.addEventListener('error', (ev) => {
   const img = ev.target;
   if (img.tagName !== 'IMG') return;
+  if (img.closest('.mosaic')) { img.remove(); return; }
   const it = img.closest('.item');
-  if (it) img.outerHTML = fileIcon(tab.items[+it.dataset.i]);
+  const e = it && tab.items[+it.dataset.i];
+  if (!e) return;
+  img.outerHTML = e.is_dir ? ICON_FOLDER : ICON_FILE;
 }, true);
 
 function driveName(d) {
@@ -908,6 +933,7 @@ function renderChrome() {
   const pcSearch = tab.path === HOME && typeof indexReady === 'function' && indexReady();
   els.search.disabled = tab.path === HOME && !pcSearch;
   els.search.placeholder = pcSearch ? 'Rechercher sur tout le PC…' : 'Rechercher… (type:image note:4 p:prompt)';
+  if (typeof syncClearSearch === 'function') syncClearSearch();
   els.hidden.classList.toggle('on', prefs.showHidden);
   els.previewBtn.classList.toggle('on', prefs.preview);
   els.viewList.classList.toggle('on', prefs.view === 'list');
@@ -929,12 +955,14 @@ function markActive() {
 
 function updateActions() {
   const home = tab.path === HOME;
+  const ro = home || !!tab.trash || (!!tab.net && !tab.deep);
   const n = tab.selected.size;
-  els.newFolder.disabled = els.paste.disabled = els.terminal.disabled = home || !!tab.trash;
-  els.cut.disabled = els.copy.disabled = n === 0 || !!tab.trash;
-  els.del.disabled = n === 0;
-  els.rename.disabled = n !== 1 || !!tab.trash;
-  els.props.disabled = els.more.disabled = home && n === 0;
+  els.newFolder.disabled = els.paste.disabled = els.terminal.disabled = ro;
+  els.cut.disabled = els.copy.disabled = n === 0 || !!tab.trash || (!!tab.net && !tab.deep);
+  els.del.disabled = n === 0 || (!!tab.net && !tab.deep);
+  els.del.title = tab.trash ? 'Supprimer définitivement (Suppr)' : 'Envoyer à la Corbeille (Suppr)';
+  els.rename.disabled = n !== 1 || !!tab.trash || (!!tab.net && !tab.deep);
+  els.props.disabled = els.more.disabled = (home && n === 0) || (!!tab.net && !tab.deep);
 }
 
 function updateStatus() {
@@ -1689,6 +1717,29 @@ function hideMenu() {
   els.menu.hidden = true;
   if (nativeOpen) invoke('native_preview_visible', { visible: true }).catch(() => {});
 }
+// Navigation clavier dans le menu contextuel (Maj+F10, flèches, Entrée, Échap)
+document.addEventListener('keydown', (ev) => {
+  if (els.menu.hidden) return;
+  const btns = [...els.menu.querySelectorAll('button:not(:disabled)')];
+  if (!btns.length) return;
+  const cur = btns.findIndex((b) => b.classList.contains('kbd-sel'));
+  if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    btns.forEach((b) => b.classList.remove('kbd-sel'));
+    const next = cur < 0 ? (ev.key === 'ArrowDown' ? 0 : btns.length - 1) : (cur + (ev.key === 'ArrowDown' ? 1 : -1) + btns.length) % btns.length;
+    btns[next].classList.add('kbd-sel');
+    btns[next].scrollIntoView({ block: 'nearest' });
+  } else if (ev.key === 'Enter' && cur >= 0) {
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    btns[cur].click();
+  } else if (ev.key === 'Escape') {
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    hideMenu();
+  }
+}, true);
 
 function itemMenu() {
   if (tab.virtual) return virtualItemMenu(selectedEntries());
@@ -2035,10 +2086,13 @@ els.content.addEventListener('contextmenu', (ev) => {
   const card = ev.target.closest('.card');
   if (card) {
     const p = card.dataset.path;
+    if (p === NETWORK) { showMenu(ev.clientX, ev.clientY, netBlankMenu()); return; }
     if (ev.shiftKey) { shellMenu([p]); return; }
+    const remote = shared.drives.find((d) => d.remote && samePath(d.path, p));
     showMenu(ev.clientX, ev.clientY, [
       { label: 'Ouvrir', run: () => openCard(card) },
       !card.dataset.file && { label: 'Ouvrir dans un nouvel onglet', run: () => newTab(p, { activate: false }) },
+      ...(remote ? [{ label: 'Déconnecter le lecteur réseau', run: () => netDisconnect(remote) }] : []),
       !card.dataset.file && { label: 'Ouvrir dans le Terminal', run: () => openTerminal(p) },
       { label: 'Copier le chemin', run: () => copyPaths([p]) },
       '-',
@@ -2084,6 +2138,14 @@ sidebar.addEventListener('contextmenu', (ev) => {
   if (!b || b.dataset.path === HOME) return;
   const p = b.dataset.path;
   if (p === NETWORK) { showMenu(ev.clientX, ev.clientY, netBlankMenu()); return; }
+  if (p === TRASH) {
+    showMenu(ev.clientX, ev.clientY, [
+      { label: 'Ouvrir dans un nouvel onglet', run: () => newTab(TRASH, { activate: false }) },
+      '-',
+      ...(typeof trashBlankMenu === 'function' ? trashBlankMenu() : []),
+    ]);
+    return;
+  }
   if (ev.shiftKey) { shellMenu([p]); return; }
   const remote = shared.drives.find((d) => d.remote && samePath(d.path, p));
   showMenu(ev.clientX, ev.clientY, [
@@ -2113,13 +2175,30 @@ els.previewBtn.onclick = togglePreview;
 els.viewList.onclick = () => setView('list');
 els.viewGrid.onclick = () => setView('grid');
 
+let searchDebounce = 0;
+const clearSearchBtn = $('btn-clear-search');
+const syncClearSearch = () => { if (clearSearchBtn) clearSearchBtn.hidden = !els.search.value; };
+if (clearSearchBtn) {
+  clearSearchBtn.onclick = (ev) => {
+    ev.preventDefault();
+    els.search.value = '';
+    els.search.dispatchEvent(new Event('input', { bubbles: true }));
+    els.search.focus();
+  };
+}
 els.search.addEventListener('input', () => {
+  syncClearSearch();
   tab.filter = els.search.value;
   tab.selected.clear();
   tab.anchor = tab.focus = -1;
-  render();
-  els.content.scrollTop = 0;
-  renderWindow(true);
+  clearTimeout(searchDebounce);
+  const run = () => {
+    render(true);
+    els.content.scrollTop = 0;
+    renderWindow(true);
+  };
+  if (tab.entries.length > 400) searchDebounce = setTimeout(run, 75);
+  else run();
 });
 els.search.addEventListener('keydown', (ev) => {
   if (ev.key === 'Escape') {
@@ -2184,6 +2263,7 @@ document.addEventListener('keydown', (ev) => {
   if (!modal.hidden) return; // une fenêtre d'options est ouverte
   if (ev.ctrlKey && ev.key === ',') { ev.preventDefault(); openOptions(); return; }
   if (ev.ctrlKey && k === 'n' && !ev.shiftKey) { ev.preventDefault(); winCall('new_window', { path: tab.path === HOME ? '::home' : tab.path }); return; }
+  if (ev.ctrlKey && ev.shiftKey && k === 't') { ev.preventDefault(); reopenClosedTab(); return; }
   if (ev.ctrlKey && k === 't') { ev.preventDefault(); newTab(); return; }
   if (ev.ctrlKey && k === 'w') { ev.preventDefault(); closeTab(tab); return; }
   if (ev.ctrlKey && ev.key === 'Tab') { ev.preventDefault(); cycleTab(ev.shiftKey ? -1 : 1); return; }
@@ -2195,7 +2275,7 @@ document.addEventListener('keydown', (ev) => {
   if (ev.altKey && ev.key === 'ArrowRight') { ev.preventDefault(); goForward(); return; }
   if (ev.altKey && ev.key === 'ArrowUp') { ev.preventDefault(); goUp(); return; }
 
-  if (ev.target.closest('input')) return;
+  if (ev.target.closest('input, textarea, select')) return;
 
   if (ev.altKey && ev.key === 'Enter') { ev.preventDefault(); showProperties(); return; }
   if ((ev.shiftKey && ev.key === 'F10') || ev.key === 'ContextMenu') {
@@ -2264,6 +2344,7 @@ let modalClose = null;
 
 function openModal(html, onClose) {
   if (nativeOpen) invoke('native_preview_visible', { visible: false }).catch(() => {});
+  modalBox.onclick = modalBox.onchange = modalBox.oninput = null;
   modalBox.innerHTML = html;
   modal.hidden = false;
   modalClose = onClose;
@@ -2271,6 +2352,7 @@ function openModal(html, onClose) {
 function closeModal(result) {
   if (modal.hidden) return;
   modal.hidden = true;
+  modalBox.onclick = modalBox.onchange = modalBox.oninput = null;
   modalBox.innerHTML = '';
   if (nativeOpen) invoke('native_preview_visible', { visible: true }).catch(() => {});
   const cb = modalClose;
@@ -2279,10 +2361,11 @@ function closeModal(result) {
   els.content.focus();
 }
 modal.addEventListener('mousedown', (ev) => { if (ev.target === modal) closeModal(false); });
-modal.addEventListener('keydown', (ev) => {
-  ev.stopPropagation();
-  if (ev.key === 'Escape') closeModal(false);
-});
+modal.addEventListener('keydown', (ev) => { ev.stopPropagation(); });
+document.addEventListener('keydown', (ev) => {
+  if (modal.hidden) return;
+  if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeModal(false); }
+}, true);
 
 /** Petite boîte de confirmation (renvoie true / false). */
 function confirmDialog(message, okLabel, danger) {

@@ -67,7 +67,12 @@ pub fn user_sid() -> Option<String> {
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
         let mut len = 0u32;
         let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
-        let mut buf = vec![0u8; len as usize];
+        if (len as usize) < std::mem::size_of::<TOKEN_USER>() {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        // Buffer aligné sur usize (évite l'UB d'alignement sur TOKEN_USER)
+        let mut buf = vec![0usize; (len as usize).div_ceil(std::mem::size_of::<usize>())];
         let ok = GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr().cast()), len, &mut len);
         let _ = CloseHandle(token);
         ok.ok()?;
@@ -113,7 +118,7 @@ pub fn list(drives: &[String]) -> Vec<TrashItem> {
             let Some(suffix) = name.strip_prefix("$I") else { continue };
             let Some((size, when, origin)) = read_info(&e.path()) else { continue };
             let item = bin.join(format!("$R{suffix}"));
-            let Ok(meta) = fs::metadata(&item) else { continue }; // $I orphelin
+            let Ok(meta) = fs::symlink_metadata(&item) else { continue }; // $I orphelin (garde les liens cassés visibles)
             // Les attributs de l'élément d'origine sont conservés : un fichier caché le reste dans la Corbeille
             let a = attrs(&meta) & !(SYSTEM); // la Corbeille ajoute parfois « système » : sans importance ici
             out.push(TrashItem {

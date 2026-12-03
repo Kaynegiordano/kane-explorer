@@ -279,7 +279,7 @@ async function deepSearchPC(text) {
   text = (text || '').trim();
   const words = deepQuery(text).words;
   if (!words.length) { toast('Tapez au moins un mot du nom cherché', 'error'); return; }
-  if (tab.path === HOME || tab.virtual || tab.trash) await navigate(shared.places.find((p) => p.kind === 'home')?.path || 'C:\\');
+  if (tab.path === HOME || tab.virtual || tab.trash || tab.net) await navigate(shared.places.find((p) => p.kind === 'home')?.path || 'C:\\');
   const t = tab;
   deepStop(t);
   const job = (Math.random() * 0x7fffffff) >>> 0;

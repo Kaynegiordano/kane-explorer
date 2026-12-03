@@ -29,10 +29,9 @@ pub fn computers() -> Result<Vec<NetComputer>, String> {
 }
 
 fn computers_now() -> Result<Vec<NetComputer>, String> {
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
     use windows::Win32::UI::Shell::{BHID_EnumItems, FOLDERID_NetworkFolder, IEnumShellItems, IShellItem, SHGetKnownFolderItem, KF_FLAG_DEFAULT, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY};
+    let _com = crate::win::ComGuard::mta();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let res = (|| -> windows::core::Result<Vec<NetComputer>> {
             let folder: IShellItem = SHGetKnownFolderItem(&FOLDERID_NetworkFolder, KF_FLAG_DEFAULT, None)?;
             let items: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
@@ -61,7 +60,6 @@ fn computers_now() -> Result<Vec<NetComputer>, String> {
             out.dedup_by(|a, b| a.path.eq_ignore_ascii_case(&b.path));
             Ok(out)
         })();
-        CoUninitialize();
         res.map_err(|e| e.message().to_string())
     }
 }

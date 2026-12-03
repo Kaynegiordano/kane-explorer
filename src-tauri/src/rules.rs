@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -59,7 +59,7 @@ struct State {
     watchers: HashMap<String, notify::RecommendedWatcher>,
     log: VecDeque<String>,
     tx: Option<mpsc::Sender<PathBuf>>,
-    emit: Option<Emit>,
+    emit: Option<Arc<Mutex<Emit>>>,
 }
 
 fn state() -> &'static Mutex<State> {
@@ -82,7 +82,7 @@ pub fn init(dir: &Path, emit: Emit) {
         s.file = file;
         s.rules = rules;
         s.tx = Some(tx);
-        s.emit = Some(emit);
+        s.emit = Some(Arc::new(Mutex::new(emit)));
     }
     std::thread::spawn(move || worker(rx));
     rewatch();
@@ -111,38 +111,48 @@ pub fn recent_log() -> Vec<String> {
 
 /// Un observateur par dossier qui a au moins une règle active.
 fn rewatch() {
-    let mut s = state().lock().unwrap();
-    let wanted: Vec<String> = s.rules.iter().filter(|r| r.on).map(|r| r.folder.clone()).collect();
-    let keys: Vec<String> = wanted.iter().map(|f| norm(f)).collect();
-    s.watchers.retain(|k, _| keys.contains(k));
-    let Some(tx) = s.tx.clone() else { return };
-    for f in wanted {
-        let k = norm(&f);
-        if s.watchers.contains_key(&k) {
-            continue;
+    let mut dropped = Vec::new();
+    {
+        let mut s = state().lock().unwrap();
+        let wanted: Vec<String> = s.rules.iter().filter(|r| r.on).map(|r| r.folder.clone()).collect();
+        let keys: Vec<String> = wanted.iter().map(|f| norm(f)).collect();
+        let stale: Vec<String> = s.watchers.keys().filter(|k| !keys.contains(k)).cloned().collect();
+        for k in stale {
+            if let Some(w) = s.watchers.remove(&k) {
+                dropped.push(w);
+            }
         }
-        let tx = tx.clone();
-        let Ok(mut w) = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-            let Ok(ev) = res else { return };
-            if matches!(ev.kind, notify::EventKind::Access(_) | notify::EventKind::Remove(_)) {
-                return;
+        let Some(tx) = s.tx.clone() else { return };
+        for f in wanted {
+            let k = norm(&f);
+            if s.watchers.contains_key(&k) {
+                continue;
             }
-            for p in ev.paths {
-                let _ = tx.send(p);
+            let tx = tx.clone();
+            let Ok(mut w) = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                let Ok(ev) = res else { return };
+                if matches!(ev.kind, notify::EventKind::Access(_) | notify::EventKind::Remove(_)) {
+                    return;
+                }
+                for p in ev.paths {
+                    let _ = tx.send(p);
+                }
+            }) else {
+                continue;
+            };
+            if w.watch(Path::new(&f), notify::RecursiveMode::NonRecursive).is_ok() {
+                s.watchers.insert(k, w);
             }
-        }) else {
-            continue;
-        };
-        if w.watch(Path::new(&f), notify::RecursiveMode::NonRecursive).is_ok() {
-            s.watchers.insert(k, w);
         }
     }
+    // Libération des observateurs hors verrou
+    drop(dropped);
 }
 
 /// Attend qu'un fichier soit complet : taille identique à deux lectures espacées, et ouvrable en écriture
 /// (un navigateur qui écrit encore le garde verrouillé).
 fn worker(rx: mpsc::Receiver<PathBuf>) {
-    let mut pending: HashMap<PathBuf, (u64, Instant)> = HashMap::new();
+    let mut pending: HashMap<PathBuf, (u64, Instant, u32)> = HashMap::new();
     loop {
         let timeout = if pending.is_empty() { Duration::from_secs(3600) } else { Duration::from_millis(500) };
         match rx.recv_timeout(timeout) {
@@ -151,13 +161,13 @@ fn worker(rx: mpsc::Receiver<PathBuf>) {
                 if name.starts_with("~$") || name.starts_with('.') || TEMPORARY.contains(&ext_of(&name).as_str()) {
                     continue;
                 }
-                pending.insert(p, (u64::MAX, Instant::now()));
+                pending.insert(p, (u64::MAX, Instant::now(), 0));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
         let mut ready = Vec::new();
-        pending.retain(|p, (size, since)| {
+        pending.retain(|p, (size, since, tries)| {
             let Ok(m) = fs::metadata(p) else { return false }; // disparu (renommé, supprimé)
             if !m.is_file() {
                 return false;
@@ -165,12 +175,17 @@ fn worker(rx: mpsc::Receiver<PathBuf>) {
             if m.len() != *size {
                 *size = m.len();
                 *since = Instant::now();
+                *tries = 0;
                 return true;
             }
             if since.elapsed() < Duration::from_millis(1500) {
                 return true;
             }
-            if fs::OpenOptions::new().append(true).open(p).is_err() {
+            if !m.permissions().readonly() && fs::OpenOptions::new().append(true).open(p).is_err() {
+                *tries += 1;
+                if *tries >= 20 {
+                    return false; // verrouillé trop longtemps : on abandonne pour ne pas tourner indéfiniment
+                }
                 *since = Instant::now(); // encore utilisé : on réessaie plus tard
                 return true;
             }
@@ -184,15 +199,17 @@ fn worker(rx: mpsc::Receiver<PathBuf>) {
 }
 
 fn log(folder: &str, text: String) {
-    let mut s = state().lock().unwrap();
-    let stamp = {
-        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        t
+    let emit = {
+        let mut s = state().lock().unwrap();
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        s.log.push_front(format!("{stamp}\t{text}"));
+        s.log.truncate(60);
+        s.emit.clone()
     };
-    s.log.push_front(format!("{stamp}\t{text}"));
-    s.log.truncate(60);
-    if let Some(e) = &s.emit {
-        e(folder, &text);
+    if let Some(e) = emit {
+        if let Ok(f) = e.lock() {
+            f(folder, &text);
+        }
     }
 }
 

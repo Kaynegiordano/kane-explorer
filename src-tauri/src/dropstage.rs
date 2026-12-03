@@ -27,7 +27,7 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
-use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, GetPropW};
+use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, GetPropW, IsWindow};
 
 /// Un glisser lancé par Kane (`win::start_drag`) est en cours : ses dépôts dans Kane restent ordinaires.
 pub static OWN_DRAG: AtomicBool = AtomicBool::new(false);
@@ -128,7 +128,7 @@ pub fn resolve(paths: &[String]) -> Option<Vec<String>> {
     let mut any = false;
     let out = paths
         .iter()
-        .map(|p| match st.iter().position(|(k, _, _)| *k == key(p)) {
+        .map(|p| match st.iter().rposition(|(k, _, _)| *k == key(p)) {
             Some(i) => {
                 any = true;
                 st.remove(i).1.to_string_lossy().into_owned()
@@ -192,9 +192,15 @@ impl IDropTarget_Impl for StagingTarget_Impl {
     }
 }
 
+/// Purge les HWNDs détruits pour éviter toute collision si Windows recycle un identifiant de fenêtre.
+pub fn purge_dead() {
+    WRAPPED.with(|w| w.borrow_mut().retain(|&h| unsafe { IsWindow(Some(HWND(h as _))).as_bool() }));
+}
+
 /// Enveloppe les récepteurs de dépôt des fenêtres enfants (WebView2) de `top`. À appeler sur le fil principal.
 /// Renvoie le nombre de récepteurs enveloppés dans cette fenêtre (0 : wry n'en a pas encore inscrit).
 pub fn guard(top: HWND) -> usize {
+    purge_dead();
     unsafe extern "system" fn each(h: HWND, _: LPARAM) -> BOOL {
         let id = h.0 as isize;
         if WRAPPED.with(|w| w.borrow().contains(&id)) {

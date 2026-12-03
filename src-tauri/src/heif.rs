@@ -67,7 +67,7 @@ fn boxes(data: &[u8], start: usize, end: usize) -> Vec<([u8; 4], usize, usize)> 
         } else if size == 0 {
             size = end - i;
         }
-        if size < header || i + size > end {
+        if size < header || i.checked_add(size).is_none_or(|e| e > end) {
             break;
         }
         out.push((kind, i + header, i + size));
@@ -79,23 +79,23 @@ fn boxes(data: &[u8], start: usize, end: usize) -> Vec<([u8; 4], usize, usize)> 
 /// Bloc EXIF (en-tête TIFF compris) d'un fichier HEIF / AVIF, s'il en a un.
 pub fn exif_from_heif(data: &[u8]) -> Option<Vec<u8>> {
     let (_, ms, me) = boxes(data, 0, data.len()).into_iter().find(|(k, _, _)| k == b"meta")?;
-    let children = boxes(data, ms + 4, me); // `meta` est une FullBox : version + drapeaux
+    let children = boxes(data, ms.checked_add(4)?, me); // `meta` est une FullBox : version + drapeaux
     // iinf : identifiant de l'item de type « Exif »
     let (_, is, ie) = *children.iter().find(|(k, _, _)| k == b"iinf")?;
-    let iinf_v = data[is];
-    let first = is + 4 + if iinf_v == 0 { 2 } else { 4 };
+    let iinf_v = *data.get(is)?;
+    let first = is.checked_add(4 + if iinf_v == 0 { 2 } else { 4 })?;
     let exif_id = boxes(data, first, ie).into_iter().filter(|(k, _, _)| k == b"infe").find_map(|(_, s, _)| {
-        let v = data[s];
+        let v = *data.get(s)?;
         if v < 2 {
             return None;
         }
         let (id, after) = if v == 2 { (be(data, s + 4, 2)?, s + 6) } else { (be(data, s + 4, 4)?, s + 8) };
-        (data.get(after + 2..after + 6)? == b"Exif").then_some(id)
+        (data.get(after.checked_add(2)?..after.checked_add(6)?)? == b"Exif").then_some(id)
     })?;
     // iloc : où sont ses octets
     let (_, ls, _) = *children.iter().find(|(k, _, _)| k == b"iloc")?;
-    let v = data[ls];
-    let mut p = ls + 4;
+    let v = *data.get(ls)?;
+    let mut p = ls.checked_add(4)?;
     let sizes = *data.get(p)?;
     let (off_sz, len_sz) = ((sizes >> 4) as usize, (sizes & 15) as usize);
     let sizes2 = *data.get(p + 1)?;
@@ -105,18 +105,18 @@ pub fn exif_from_heif(data: &[u8]) -> Option<Vec<u8>> {
     for _ in 0..count {
         let id = if v < 2 { let x = be(data, p, 2)?; p += 2; x } else { let x = be(data, p, 4)?; p += 4; x };
         let method = if v >= 1 { let m = be(data, p, 2)? & 15; p += 2; m } else { 0 };
-        p += 2; // data_reference_index
+        p = p.checked_add(2)?; // data_reference_index
         let base = if base_sz > 0 { be(data, p, base_sz)? } else { 0 };
-        p += base_sz;
+        p = p.checked_add(base_sz)?;
         let extents = be(data, p, 2)?;
-        p += 2;
+        p = p.checked_add(2)?;
         let mut bytes = Vec::new();
         for _ in 0..extents {
-            p += idx_sz;
+            p = p.checked_add(idx_sz)?;
             let off = if off_sz > 0 { be(data, p, off_sz)? } else { 0 };
-            p += off_sz;
+            p = p.checked_add(off_sz)?;
             let len = if len_sz > 0 { be(data, p, len_sz)? } else { 0 };
-            p += len_sz;
+            p = p.checked_add(len_sz)?;
             if id != exif_id {
                 continue;
             }
@@ -125,14 +125,15 @@ pub fn exif_from_heif(data: &[u8]) -> Option<Vec<u8>> {
                 1 => children.iter().find(|(k, _, _)| k == b"idat")?.1,
                 _ => return None,
             };
-            let start = origin + (base + off) as usize;
-            let end = if len == 0 { data.len() } else { start + len as usize };
+            let rel = usize::try_from(base.checked_add(off)?).ok()?;
+            let start = origin.checked_add(rel)?;
+            let end = if len == 0 { data.len() } else { start.checked_add(usize::try_from(len).ok()?)? };
             bytes.extend_from_slice(data.get(start..end)?);
         }
         if id == exif_id {
             // 4 octets : décalage jusqu'à l'en-tête TIFF (souvent « Exif\0\0 » à sauter)
             let skip = be(&bytes, 0, 4)? as usize;
-            let tiff = bytes.get(4 + skip..)?;
+            let tiff = bytes.get(4usize.checked_add(skip)?..)?;
             return (tiff.starts_with(b"II*\0") || tiff.starts_with(b"MM\0*")).then(|| tiff.to_vec());
         }
     }
@@ -300,5 +301,17 @@ mod tests {
     fn crc_png_connu() {
         // CRC officiel du bloc IEND
         assert_eq!(crc32(b"IEND"), 0xAE42_6082);
+    }
+
+    #[test]
+    fn heif_boites_vides_sans_panic() {
+        // Boîtes meta/iinf/iloc tronquées ou vides : jamais de panic
+        let empty_meta = [0, 0, 0, 12, b'm', b'e', b't', b'a', 0, 0, 0, 0];
+        assert!(exif_from_heif(&empty_meta).is_none());
+        let empty_iinf = [
+            0, 0, 0, 20, b'm', b'e', b't', b'a', 0, 0, 0, 0,
+            0, 0, 0, 8, b'i', b'i', b'n', b'f',
+        ];
+        assert!(exif_from_heif(&empty_iinf).is_none());
     }
 }

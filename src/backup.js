@@ -3,7 +3,7 @@
    notes en étoiles, étiquettes, apparence, options... (tout `kane.*` du localStorage, sauf ce qui est propre à une
    session : onglets ouverts, étagère, historique récent, fenêtres ouvertes). Chargé en dernier. */
 
-const BACKUP_SKIP = /^kane\.(tabs|win\..*|lastOrganize|justUpdated|updateNotified|recent|shelf)$/;
+const BACKUP_SKIP = /^kane\.(tabs|win\..*|lastOrganize|justUpdated|updateNotified|recent|shelf|copy-history|dual)$/;
 const BACKUP_NAME = /^Kane-reglages.*\.json$/i;
 
 function settingsSnapshot() {

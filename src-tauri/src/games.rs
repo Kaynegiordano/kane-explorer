@@ -114,6 +114,8 @@ pub fn obs_recordings() -> Vec<(String, String)> {
 /* ---------------- 3. Journal des jeux de Kane ---------------- */
 
 static JOURNAL: OnceLock<Mutex<Journal>> = OnceLock::new();
+#[cfg(windows)]
+static HOOK_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 struct Journal {
     file: PathBuf,
@@ -146,6 +148,17 @@ pub fn set_journal(dir: &Path, on: bool) -> Result<(), String> {
                 j.file = PathBuf::new(); // plus rien n'est écrit
             }
         }
+        #[cfg(windows)]
+        {
+            let tid = HOOK_THREAD.swap(0, std::sync::atomic::Ordering::SeqCst);
+            if tid != 0 {
+                unsafe {
+                    use windows::Win32::Foundation::{LPARAM, WPARAM};
+                    use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+                    let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -172,8 +185,8 @@ fn note(exe: &str) {
 pub fn start_journal(dir: &Path) {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
-    use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
-    use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, GetWindowRect, TranslateMessage, MSG};
+    use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+    use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, GetWindowRect, PeekMessageW, TranslateMessage, MSG, PM_NOREMOVE};
     let file = journal_file(dir);
     // Journal trop long : on garde la moitié la plus récente
     if fs::metadata(&file).map(|m| m.len() > 2_000_000).unwrap_or(false) {
@@ -185,11 +198,14 @@ pub fn start_journal(dir: &Path) {
     }
     if let Some(j) = JOURNAL.get() {
         if let Ok(mut j) = j.lock() {
-            j.file = file; // déjà démarré : réactivé
+            j.file = file; // réactivé
         }
-        return;
+    } else {
+        let _ = JOURNAL.set(Mutex::new(Journal { file, current: String::new() }));
     }
-    let _ = JOURNAL.set(Mutex::new(Journal { file, current: String::new() }));
+    if HOOK_THREAD.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+        return; // crochet déjà actif
+    }
     unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, hwnd: HWND, id_object: i32, _: i32, _: u32, _: u32) {
         if id_object != 0 || hwnd.0.is_null() {
             return;
@@ -206,16 +222,24 @@ pub fn start_journal(dir: &Path) {
         note(if excluded(&exe.to_lowercase()) { "" } else { &exe });
     }
     std::thread::spawn(|| unsafe {
+        let mut msg = MSG::default();
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        let tid = windows::Win32::System::Threading::GetCurrentThreadId();
+        if HOOK_THREAD.compare_exchange(0, tid, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst).is_err() {
+            return;
+        }
         // EVENT_SYSTEM_FOREGROUND (3), WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
         let hook = SetWinEventHook(3, 3, None, Some(on_foreground), 0, 0, 2);
         if hook.0.is_null() {
+            HOOK_THREAD.store(0, std::sync::atomic::Ordering::SeqCst);
             return;
         }
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        let _ = UnhookWinEvent(hook);
+        let _ = HOOK_THREAD.compare_exchange(tid, 0, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
     });
 }
 #[cfg(not(windows))]

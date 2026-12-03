@@ -141,7 +141,8 @@ document.addEventListener('keydown', (ev) => {
 // La Corbeille change aussi hors de Kane (Bureau, autres logiciels) : relue au retour dans la fenêtre
 let trashFocusAt = 0;
 window.addEventListener('focus', () => {
-  if (Date.now() - trashFocusAt < 3000) return;
+  const gap = tab?.trash ? 3000 : 30000;
+  if (Date.now() - trashFocusAt < gap) return;
   trashFocusAt = Date.now();
   if (tab?.trash) refresh(true).then(() => trashCountRefresh(tab.entries)); else trashCountRefresh();
 });

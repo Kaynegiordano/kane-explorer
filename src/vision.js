@@ -45,7 +45,7 @@ function paintVisionFolders() {
   const box = $('vision-folders');
   if (!box) return;
   box.hidden = !kVision.on;
-  const here = tab && tab.path !== HOME && !tab.virtual && !tab.trash && !tab.deep ? tab.path : '';
+  const here = tab && tab.path !== HOME && !tab.virtual && !tab.trash && !tab.deep && !tab.net ? tab.path : '';
   box.innerHTML = '<div class="vf-title">Dossiers analysés (sous-dossiers compris) :</div>' +
     (kVision.folders.length ? kVision.folders.map((f, i) => `<div class="vf-row"><span title="${esc(f)}">${esc(f)}</span><button class="btn" data-vf-del="${i}" title="Ne plus analyser ce dossier">Retirer</button></div>`).join('')
       : '<div class="vf-row"><span>Aucun dossier.</span></div>') +
@@ -117,7 +117,7 @@ function visionPrepare(r) {
 
 /** Ouvre les résultats dans l'onglet courant (même affichage qu'une recherche dans les sous-dossiers). */
 async function visionShow(deep, call) {
-  if (tab.path === HOME || tab.virtual || tab.trash) {
+  if (tab.path === HOME || tab.virtual || tab.trash || tab.net) {
     const start = kVision.folders[0] || shared.places.find((p) => p.kind === 'home')?.path || 'C:\\';
     await navigate(start);
   }
@@ -138,8 +138,11 @@ async function visionShow(deep, call) {
   if (r && !r.ready) toast('La recherche par description n’est pas encore prête (Options)', 'error');
   t.entries = r ? visionPrepare(r) : [];
   Object.assign(t.deep, { running: false, ms: Math.round(performance.now() - t0) });
-  // Des images : la grille les montre mieux qu'une liste
-  if (prefs.view !== 'grid' && t.entries.length) setView('grid');
+  // Des images : vue grille temporaire (sans écraser le réglage mémorisé du dossier)
+  if (prefs.view !== 'grid' && t.entries.length) {
+    t.deep.prevView = prefs.view;
+    prefs.view = 'grid';
+  }
   deepPaint(t, true);
 }
 
@@ -172,8 +175,10 @@ let palVisionTimer = 0, palVisionSeq = 0;
         run: () => openEntry(e), alt: () => navigate(parentOf(e.path) || HOME, { select: e.path }),
       }));
       rows.push({ group: 'Image', label: `Toutes les images qui montrent « ${raw} »`, hint: 'recherche par description', run: () => deepSearchVision(raw) });
+      const cur = pal.items[pal.sel];
       const keep = pal.items.filter((x) => x.group !== 'Image');
       pal.items = [...keep.slice(0, 8), ...rows, ...keep.slice(8)];
+      if (cur) { const idx = pal.items.indexOf(cur); if (idx >= 0) pal.sel = idx; }
       paletteRender();
     }, 220);
   };

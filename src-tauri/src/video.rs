@@ -7,9 +7,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use crate::extras::quiet;
+
+static FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Chemin de ffmpeg (« ffmpeg » s'il est dans le PATH), cherché une seule fois.
 pub fn ffmpeg_path() -> Option<PathBuf> {
@@ -21,10 +24,10 @@ pub fn ffmpeg_path() -> Option<PathBuf> {
                 return Some(PathBuf::from("ffmpeg"));
             }
             let mut candidates: Vec<PathBuf> = Vec::new();
-            for letter in b'C'..=b'Z' {
-                let root = PathBuf::from(format!("{}:\\KaneOS", letter as char));
-                candidates.push(root.join("KaneClip").join("bin").join("ffmpeg.exe"));
+            for drive in crate::index::fixed_drives() {
+                let root = PathBuf::from(&drive).join("KaneOS");
                 candidates.push(root.join("KaneAppData").join("bin").join("ffmpeg.exe"));
+                candidates.push(root.join("KaneClip").join("bin").join("ffmpeg.exe"));
             }
             if let Some(local) = dirs::data_local_dir() {
                 candidates.push(local.join("Programs").join("KaneClip").join("resources").join("bin").join("ffmpeg.exe"));
@@ -83,7 +86,8 @@ pub fn save_frame(input: &Path, which: &Frame, name_for: impl Fn(&Path, &str) ->
     let stem = input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "video".into());
     let dir = input.parent().ok_or("Chemin invalide")?;
     // Fichier temporaire à côté (même disque) puis renommé : jamais de PNG à moitié écrit sous le nom final
-    let tmp = dir.join(format!(".kane-image-{}.png", std::process::id() as u128 * 1_000_000 + crate::now_ms() as u128 % 1_000_000));
+    let seq = FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".kane-image-{}-{seq}.png", std::process::id()));
     let r = match which {
         Frame::First => run(&[], input, &["-frames:v", "1"], &tmp),
         Frame::Last => {
