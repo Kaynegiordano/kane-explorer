@@ -345,9 +345,9 @@ function entrySignature(entries) {
 /** Recharge le dossier de l'onglet actif en conservant sélection et défilement. */
 async function refresh(force = false) {
   const t = tab;
+  if (t.deep) return deepRefresh(t, force); // résultats d'une recherche (y compris depuis l'Accueil)
   if (t.path === HOME) { await loadSidebar(); render(); return true; }
   if (t.navPending) return true; // une navigation est en cours : elle chargera un contenu à jour
-  if (t.deep) return deepRefresh(t, force); // résultats d'une recherche dans les sous-dossiers (search.js)
   const id = ++t.loadId;
   let entries;
   try { entries = prepare(t.trash ? await invoke('trash_list') : t.net ? await netList(t.path, false) : t.virtual ? await loadArchive(t.virtual, true) : await invoke('list_dir', { path: t.path })); }
@@ -701,9 +701,11 @@ function saveFolderView() {
   store.set('viewByFolder', saved);
 }
 
+const isHomeView = (t = tab) => !!t && t.path === HOME && !t.deep;
+
 function render(deferWindow = false) {
   syncFolderView();
-  if (tab.path === HOME) { tab.items = []; renderHome(); }
+  if (isHomeView()) { tab.items = []; renderHome(); }
   else { tab.items = computeItems(); applyGroups(); renderFiles(true, deferWindow); ensureSortMeta(); } // regroupement : groups.js
   renderChrome();
   schedulePreview();
@@ -836,7 +838,7 @@ new ResizeObserver(() => {
   if (resizeRaf) return;
   resizeRaf = requestAnimationFrame(() => {
     resizeRaf = 0;
-    if (!tab || tab.path === HOME || !paneEl('vbody')) return;
+    if (!tab || isHomeView() || !paneEl('vbody')) return;
     // Moins (ou plus) de colonnes qui tiennent : l'en-tête doit être reconstruit
     if (prefs.view === 'list' && visibleColumns(els.content.clientWidth - 48).join() !== listCols.join()) {
       const top = els.content.scrollTop;
@@ -873,17 +875,22 @@ function driveName(d) {
 const driveIcon = (d) => (d.remote ? ICON_NETDRIVE : ICON_DRIVE);
 
 function renderHome() {
-  const places = quickPlaces().map((p) =>
+  const q = (tab?.filter || '').trim().toLowerCase();
+  const match = (...fields) => !q || fields.some((f) => String(f || '').toLowerCase().includes(q));
+  const placesList = quickPlaces().filter((p) => match(p.name, p.path));
+  const places = placesList.map((p) =>
     `<button class="card" data-path="${esc(p.path)}">${placeIcon(p)}<div class="info"><div class="title">${esc(p.name)}</div><div class="sub">${esc(p.path)}</div></div></button>`
   ).join('');
-  const drives = shared.drives.map((d) => {
+  const drivesList = shared.drives.filter((d) => match(driveName(d), d.path, d.remote));
+  const drives = drivesList.map((d) => {
     const used = d.total ? (d.total - d.free) / d.total : 0;
     return `<button class="card" data-path="${esc(d.path)}"${d.remote ? ` title="${esc(d.remote)}"` : ''}>${driveIcon(d)}<div class="info"><div class="title">${esc(driveName(d))}</div>` +
       (d.total ? `<div class="bar"><i class="${used > 0.9 ? 'full' : ''}" style="width:${(used * 100).toFixed(1)}%"></i></div>` +
         `<div class="sub">${fmtSize(d.free)} libres sur ${fmtSize(d.total)}</div>` : '') +
       `</div></button>`;
-  }).join('') + `<button class="card" data-path="${NETWORK}">${ICON_NETWORK}<div class="info"><div class="title">Réseau</div><div class="sub">PC et NAS du réseau, lecteurs réseau</div></div></button>`;
-  els.content.innerHTML = `<div class="home">${homePinnedHtml()}<h2>Accès rapide</h2><div class="cards">${places}</div><h2>Lecteurs</h2><div class="cards">${drives}</div></div>`;
+  }).join('') + (match('réseau', 'reseau', 'nas', 'pc', 'partage') ? `<button class="card" data-path="${NETWORK}">${ICON_NETWORK}<div class="info"><div class="title">Réseau</div><div class="sub">PC et NAS du réseau, lecteurs réseau</div></div></button>` : '');
+  const emptyHint = q && !places && !drives ? `<p class="empty">Aucun raccourci correspondant — appuyez sur <b>Entrée</b> pour rechercher « ${esc(tab.filter.trim())} » sur tout le PC.</p>` : '';
+  els.content.innerHTML = `<div class="home">${q ? '' : homePinnedHtml()}${places ? `<h2>Accès rapide</h2><div class="cards">${places}</div>` : ''}${drives ? `<h2>Lecteurs</h2><div class="cards">${drives}</div>` : ''}${emptyHint}</div>`;
 }
 
 function segments(path) {
@@ -929,10 +936,12 @@ function renderChrome() {
   els.back.disabled = tab.hIndex <= 0;
   els.forward.disabled = tab.hIndex >= tab.history.length - 1;
   els.up.disabled = tab.path === HOME;
-  // Accueil : recherche sur tout le PC si l'index est prêt (index.js), sinon rien à filtrer
+  // Accueil : recherche toujours active (index instantané si activé, sinon recherche sur les disques du PC)
   const pcSearch = tab.path === HOME && typeof indexReady === 'function' && indexReady();
-  els.search.disabled = tab.path === HOME && !pcSearch;
-  els.search.placeholder = pcSearch ? 'Rechercher sur tout le PC…' : 'Rechercher… (type:image note:4 p:prompt)';
+  els.search.disabled = false;
+  els.search.placeholder = tab.path === HOME
+    ? (pcSearch ? 'Rechercher sur tout le PC…' : 'Rechercher sur le PC… (Entrée pour lancer)')
+    : 'Rechercher… (type:image note:4 p:prompt)';
   if (typeof syncClearSearch === 'function') syncClearSearch();
   els.hidden.classList.toggle('on', prefs.showHidden);
   els.previewBtn.classList.toggle('on', prefs.preview);
@@ -966,7 +975,7 @@ function updateActions() {
 }
 
 function updateStatus() {
-  if (tab.path === HOME) {
+  if (isHomeView()) {
     els.count.textContent = `${plural(shared.places.length, 'dossier')} · ${plural(shared.drives.length, 'lecteur')}`;
     els.sel.textContent = '';
     return;
@@ -1358,7 +1367,7 @@ function showZoomHint(text) {
 }
 
 function setZoomLevel(i) {
-  if (!tab || tab.path === HOME) return;
+  if (!tab || isHomeView()) return;
   i = Math.max(0, Math.min(ZOOM_LEVELS.length - 1, i));
   if (i === zoomLevelIndex()) { showZoomHint(ZOOM_LEVELS[i].name); return; }
   const l = ZOOM_LEVELS[i], previousView = prefs.view;
@@ -1400,7 +1409,7 @@ document.addEventListener('wheel', (ev) => {
     if (dir > 0) goBack(); else goForward();
     return;
   }
-  if (tab.path === HOME) return;
+  if (isHomeView()) return;
   setZoomLevel(zoomLevelIndex() + dir);              // Ctrl + molette : plus grand / plus petit
 }, { passive: false });
 
@@ -1479,14 +1488,14 @@ async function updatePreview() {
   if (!prefs.preview) return;
   const token = ++previewToken;
   const pv = els.preview;
-  const sel = tab.path === HOME ? [] : selectedEntries();
+  const sel = isHomeView() ? [] : selectedEntries();
   const key = tab.path + '|' + tab.items.length + '|' + sel.map((e) => e.path + e.modified).join('|');
   if (key === previewKey) return; // rien n'a changé : on garde la vidéo / le défilement
   previewKey = key;
   await closeNative();
   if (token !== previewToken) return;
 
-  if (tab.path === HOME) {
+  if (isHomeView()) {
     pv.innerHTML = `<div class="pv-empty"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M14 4v16"/></svg><p>Sélectionnez un fichier pour afficher son aperçu</p></div>`;
     return;
   }
@@ -1825,7 +1834,7 @@ els.content.addEventListener('click', (ev) => {
     else selectCard(card);
     return;
   }
-  if (tab.path === HOME) { selectCard(null); return; }
+  if (isHomeView()) { selectCard(null); return; }
   if (suppressClick) return; // fin d'un glisser-déposer
   const it = ev.target.closest('.item');
   if (!it) { if (!ev.target.closest('.list-head')) clearSelection(); return; }
@@ -1881,7 +1890,7 @@ els.content.addEventListener('pointermove', (ev) => {
 let lasso = null;
 
 function lassoStartAllowed(ev) {
-  if (ev.button !== 0 || tab.path === HOME || renaming || !paneEl('vbody')) return false;
+  if (ev.button !== 0 || isHomeView() || renaming || !paneEl('vbody')) return false;
   const c = els.content;
   const r = c.getBoundingClientRect();
   if (ev.clientX >= r.left + c.clientWidth || ev.clientY >= r.top + c.clientHeight) return false; // ascenseur
@@ -2101,7 +2110,7 @@ els.content.addEventListener('contextmenu', (ev) => {
     ]);
     return;
   }
-  if (tab.path === HOME) return;
+  if (isHomeView()) return;
   const it = ev.target.closest('.item');
   if (it) {
     const i = +it.dataset.i;
@@ -2195,7 +2204,7 @@ els.search.addEventListener('input', () => {
   const run = () => {
     render(true);
     els.content.scrollTop = 0;
-    renderWindow(true);
+    if (!isHomeView()) renderWindow(true);
   };
   if (tab.entries.length > 400) searchDebounce = setTimeout(run, 75);
   else run();
@@ -2280,7 +2289,7 @@ document.addEventListener('keydown', (ev) => {
   if (ev.altKey && ev.key === 'Enter') { ev.preventDefault(); showProperties(); return; }
   if ((ev.shiftKey && ev.key === 'F10') || ev.key === 'ContextMenu') {
     ev.preventDefault();
-    if (tab.path === HOME) return;
+    if (isHomeView()) return;
     const el = itemEl(tab.focus);
     const r = el ? el.getBoundingClientRect() : els.content.getBoundingClientRect();
     showMenu(r.left + 40, r.top + (el ? r.height : 40), tab.selected.size ? itemMenu() : blankMenu());

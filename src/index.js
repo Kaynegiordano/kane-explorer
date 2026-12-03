@@ -92,12 +92,4 @@ let palIndexTimer = 0, palIndexSeq = 0;
   };
 }
 
-/* ----- Accueil : taper dans la recherche ouvre la palette (fichiers de tout le PC) ----- */
-els.search.addEventListener('input', () => {
-  if (tab?.path !== HOME || !indexReady()) return;
-  const v = els.search.value;
-  els.search.value = '';
-  paletteOpen(v);
-});
-
 window.addEventListener('DOMContentLoaded', () => setTimeout(() => indexStatusRefresh().then((s) => { if (s.on && (s.building || !s.count)) indexPoll(); }), 1500));

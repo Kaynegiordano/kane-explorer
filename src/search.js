@@ -212,7 +212,7 @@ function deepQuery(text) {
   return { words: parseFilter(text).words, exts: [...exts], dirs };
 }
 
-const deepAvailable = (t = tab) => !!t && t.path !== HOME && !t.virtual && !t.trash && !!t.filter.trim() && parseFilter(t.filter).mode !== 'prompt';
+const deepAvailable = (t = tab) => !!t && !t.virtual && !t.trash && !!t.filter.trim() && parseFilter(t.filter).mode !== 'prompt';
 
 function deepStop(t) {
   if (!t?.deep?.running) return;
@@ -248,20 +248,25 @@ function deepPaint(t, now = false) {
 async function deepSearch(text = tab.filter) {
   const t = tab;
   text = (text || '').trim();
-  if (t.path === HOME || t.virtual || !text || parseFilter(text).mode === 'prompt') return;
-  // Réseau (1.27.0) : tous les dossiers partagés de l'ordinateur affiché, ou de tous les ordinateurs du Réseau
-  const roots = t.net ? await netSearchRoots(t) : null;
+  if (t.virtual || !text || parseFilter(text).mode === 'prompt') return;
+  if (t.path === HOME && typeof indexReady === 'function' && indexReady() && deepQuery(text).words.length) {
+    return deepSearchPC(text);
+  }
+  // Accueil (sans index) : tous les disques locaux en parallèle ; Réseau : tous les partages accessibles
+  const roots = t.path === HOME
+    ? (shared.drives.filter((d) => !d.remote).map((d) => d.path).length ? shared.drives.filter((d) => !d.remote).map((d) => d.path) : ['C:\\'])
+    : t.net ? await netSearchRoots(t) : null;
   if (roots && !roots.length) { toast('Aucun dossier partagé accessible à parcourir (ouvrez d’abord l’ordinateur pour vous connecter)', 'error'); return; }
   deepStop(t);
   const job = (Math.random() * 0x7fffffff) >>> 0;
-  t.deep = { query: text, job, running: true, roots };
+  t.deep = { query: text, job, running: true, home: t.path === HOME, roots };
   t.entries = [];
   t.selected.clear();
   t.anchor = t.focus = -1;
   els.content.scrollTop = 0;
   deepPaint(t, true);
   try {
-    const r = await invoke('search_tree', { job, root: t.path, roots, ...deepQuery(text), hidden: prefs.showHidden, protected: prefs.showProtected, max: DEEP_MAX });
+    const r = await invoke('search_tree', { job, root: t.path === HOME ? roots[0] : t.path, roots, ...deepQuery(text), hidden: prefs.showHidden, protected: prefs.showProtected, max: DEEP_MAX });
     if (t.deep?.job !== job) return;
     deepAdd(t, r.entries);
     Object.assign(t.deep, { running: false, truncated: r.truncated, cancelled: r.cancelled, ms: r.ms, dirs: r.dirs });
@@ -273,13 +278,12 @@ async function deepSearch(text = tab.filter) {
   deepPaint(t, true);
 }
 
-/** Recherche sur tout le PC dans l'index (index.js / index.rs) ; les résultats s'affichent comme ceux des sous-dossiers.
-    Depuis l'accueil, une archive ou la Corbeille : l'onglet passe d'abord au dossier personnel. */
+/** Recherche sur tout le PC dans l'index (index.js / index.rs) ; les résultats s'affichent comme ceux des sous-dossiers. */
 async function deepSearchPC(text) {
   text = (text || '').trim();
   const words = deepQuery(text).words;
   if (!words.length) { toast('Tapez au moins un mot du nom cherché', 'error'); return; }
-  if (tab.path === HOME || tab.virtual || tab.trash || tab.net) await navigate(shared.places.find((p) => p.kind === 'home')?.path || 'C:\\');
+  if (tab.virtual || tab.trash || tab.net) await navigate(shared.places.find((p) => p.kind === 'home')?.path || 'C:\\');
   const t = tab;
   deepStop(t);
   const job = (Math.random() * 0x7fffffff) >>> 0;
@@ -300,7 +304,7 @@ async function deepSearchPC(text) {
   deepPaint(t, true);
 }
 
-/** Quitte les résultats : le dossier de départ est de nouveau affiché tel quel. */
+/** Quitte les résultats : le dossier de départ (ou l'Accueil) est de nouveau affiché tel quel. */
 async function deepExit(t = tab, clearField = true) {
   if (!t.deep) return;
   deepStop(t);
@@ -309,6 +313,7 @@ async function deepExit(t = tab, clearField = true) {
   if (clearField) { els.search.value = ''; t.filter = ''; }
   t.selected.clear();
   t.anchor = t.focus = -1;
+  if (t.path === HOME) { render(); return; }
   await refresh(true);
 }
 
@@ -344,14 +349,19 @@ function renderDeepBar() {
   deepBar.hidden = !d && !deepAvailable(t);
   if (deepBar.hidden) return;
   const q = t.filter.trim();
+  const isHome = t.path === HOME;
+  const hasIndex = typeof indexReady === 'function' && indexReady();
   const where = `« ${esc(tabTitle(t))} »`;
-  const pc = (typeof indexReady === 'function' && indexReady() ? `<button class="deep-go" data-deep="pc" title="Index de recherche rapide (Options)">${ICON_SEARCH}<span>Partout sur le PC</span></button>` : '') +
+  const pc = (!isHome && hasIndex ? `<button class="deep-go" data-deep="pc" title="Index de recherche rapide (Options)">${ICON_SEARCH}<span>Partout sur le PC</span></button>` : '') +
+    (isHome && typeof kIndex !== 'undefined' && !kIndex.on ? `<button class="btn" data-deep="enable-index" title="Indexe les disques en tâche de fond pour des recherches instantanées">Activer l’index rapide</button>` : '') +
     (typeof visionReady === 'function' && visionReady() ? `<button class="deep-go" data-deep="vision" title="Images dont le contenu correspond à la description (Options → Recherche d’images par description)">${ICON_SEARCH}<span>Images qui montrent « ${esc(q || d?.query || '')} »</span></button>` : '');
-  const go = (text) => `<button class="deep-go" data-deep="go">${ICON_SEARCH}<span>Chercher « ${esc(text)} » dans tous les sous-dossiers de ${where}</span></button>${pc}<span class="deep-kbd">Ctrl+Entrée</span>`;
-  const scope = d?.vision ? (d.similar ? '' : 'parmi les images analysées') : d?.pc ? 'sur tout le PC' : `dans les sous-dossiers de ${where}`;
+  const go = (text) => isHome
+    ? `<button class="deep-go" data-deep="go">${ICON_SEARCH}<span>Chercher « ${esc(text)} » sur tout le PC${hasIndex ? ' (instantané)' : ''}</span></button>${pc}<span class="deep-kbd">Entrée</span>`
+    : `<button class="deep-go" data-deep="go">${ICON_SEARCH}<span>Chercher « ${esc(text)} » dans tous les sous-dossiers de ${where}</span></button>${pc}<span class="deep-kbd">Ctrl+Entrée</span>`;
+  const scope = d?.vision ? (d.similar ? '' : 'parmi les images analysées') : (d?.pc || d?.home) ? 'sur tout le PC' : `dans les sous-dossiers de ${where}`;
   if (!d) { deepBar.innerHTML = go(q); return; }
   const n = t.items.length;
-  const back = '<button class="btn" data-deep="exit">Revenir au dossier</button>';
+  const back = `<button class="btn" data-deep="exit">${isHome ? 'Revenir à l’accueil' : 'Revenir au dossier'}</button>`;
   if (d.running) {
     deepBar.innerHTML = `<span class="spinner"></span><span class="deep-text">Recherche de « ${esc(d.query)} » ${scope}… <b>${plural(n, 'résultat')}</b></span><span class="grow"></span><button class="btn" data-deep="stop">Arrêter</button>${back}`;
     return;
@@ -373,6 +383,12 @@ deepBar.addEventListener('click', (ev) => {
   const a = ev.target.closest('[data-deep]')?.dataset.deep;
   if (a === 'go') { if (tab.deep?.pc && !tab.filter.trim()) deepSearchPC(tab.deep.query); else deepSearch(tab.filter.trim() || tab.deep?.query); }
   else if (a === 'pc') deepSearchPC(tab.filter.trim() || tab.deep?.query);
+  else if (a === 'enable-index') {
+    invoke('index_set', { on: true }).then(() => {
+      toast('Index rapide activé : construction en tâche de fond (quelques dizaines de secondes)');
+      if (typeof indexPoll === 'function') indexPoll();
+    }).catch((err) => toast(cleanError(err), 'error'));
+  }
   else if (a === 'vision') deepSearchVision(tab.filter.trim() || tab.deep?.query);
   else if (a === 'stop') { deepStop(tab); renderDeepBar(); }
   else if (a === 'exit') deepExit();
@@ -386,11 +402,11 @@ listen('search-hits', ({ payload }) => {
 });
 
 els.search.addEventListener('input', () => {
-  if (tab.deep && !els.search.value.trim()) deepExit(tab, false); // champ vidé (ou Échap) : retour au dossier
+  if (tab.deep && !els.search.value.trim()) deepExit(tab, false); // champ vidé (ou Échap) : retour au dossier / accueil
   else renderDeepBar();
 });
 els.search.addEventListener('keydown', (ev) => {
   if (ev.key !== 'Enter' || !deepAvailable()) return;
-  // Ctrl+Entrée : toujours ; Entrée : quand rien ne correspond dans ce qui est affiché
-  if (ev.ctrlKey || !tab.items.length) { ev.preventDefault(); deepSearch(els.search.value); }
+  // Sur l'Accueil : Entrée lance toujours la recherche sur tout le PC ; ailleurs : Ctrl+Entrée ou si aucun résultat affiché
+  if (tab.path === HOME || ev.ctrlKey || !tab.items.length) { ev.preventDefault(); deepSearch(els.search.value); }
 });
