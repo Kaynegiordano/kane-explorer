@@ -1,0 +1,854 @@
+'use strict';
+/* Parité complète Explorateur Windows pour Kane Explorer :
+   - Menu « Nouveau › » structuré (dossier, .txt, .zip, raccourci .lnk avec assistant, .bmp, .md, .json, .html)
+   - Exécuter en tant qu'administrateur, Imprimer, Monter ISO/VHD, Éjecter lecteur, Formater, Nettoyage de disque
+   - Envoyer vers › (Bureau, Documents, Dossier compressé, clés USB), Coller le raccourci, Terminaux (WT/PS/CMD/Admin)
+   - Suppression définitive (Maj+Suppr), Inverser sélection, Sélection par motif, Cases à cocher des éléments
+   - Propriétés rapides (Lecture seule, Caché, Système, Archive, Débloquer Zone.Identifier, Hash)
+   - Arborescence dépliable dans la barre latérale, chevrons du fil d'Ariane, historique Précédent/Suivant
+   - Modes d'affichage supplémentaires (Liste compacte, Mosaïques, Contenu) + bascule rapide Extensions
+   - Fichiers récents Windows sur l'Accueil + Puces de filtres de recherche & Recherche dans le contenu */
+
+const EP_ADMIN_EXT = new Set(['exe', 'msi', 'bat', 'cmd', 'ps1', 'msc', 'com']);
+const EP_PRINT_EXT = new Set([
+  'jpg', 'jpeg', 'png', 'bmp', 'gif', 'webp', 'tif', 'tiff', 'pdf',
+  'txt', 'md', 'rtf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'odt', 'html', 'htm',
+]);
+const EP_MOUNT_EXT = new Set(['iso', 'img', 'vhd', 'vhdx']);
+
+/* ---------------- Menu Nouveau structuré ---------------- */
+
+function epNewMenu(dir) {
+  const createAndRename = async (fn, label) => {
+    try {
+      const created = await fn();
+      if (typeof refresh === 'function') await refresh(true);
+      if (created && typeof selectPath === 'function') {
+        selectPath(created);
+        if (typeof startRename === 'function') {
+          const item = tab?.items?.find((x) => x.path.toLowerCase() === created.toLowerCase());
+          if (item) setTimeout(() => startRename(item), 60);
+        }
+      }
+      if (created && typeof pushUndo === 'function' && typeof undoCreate === 'function') {
+        pushUndo(label, () => undoCreate([created]));
+      }
+    } catch (e) { toast(cleanError(e), 'error'); }
+  };
+
+  const makeTemplate = async (base, ext) => {
+    let name = `${base}.${ext}`;
+    const existing = new Set((tab?.items || []).map((x) => x.name.toLowerCase()));
+    let n = 2;
+    while (existing.has(name.toLowerCase())) { name = `${base} (${n++}).${ext}`; }
+    return invoke('create_file', { dir, name });
+  };
+
+  return [
+    { label: 'Dossier', kbd: 'Ctrl+Maj+N', fn: () => doNewFolder() },
+    'sep',
+    { label: 'Document texte (.txt)', fn: () => createAndRename(() => makeTemplate('Nouveau document texte', 'txt'), 'Nouveau .txt') },
+    { label: 'Dossier compressé (.zip)', fn: () => createAndRename(() => invoke('create_empty_zip', { dir }), 'Nouveau .zip') },
+    { label: 'Raccourci (.lnk)…', fn: () => epOpenShortcutWizard(dir) },
+    { label: 'Image Bitmap (.bmp)', fn: () => createAndRename(() => invoke('create_empty_bmp', { dir }), 'Nouvelle image .bmp') },
+    'sep',
+    { label: 'Document Markdown (.md)', fn: () => createAndRename(() => makeTemplate('Nouveau document', 'md'), 'Nouveau .md') },
+    { label: 'Fichier JSON (.json)', fn: () => createAndRename(() => makeTemplate('nouveau', 'json'), 'Nouveau .json') },
+    { label: 'Page HTML (.html)', fn: () => createAndRename(() => makeTemplate('index', 'html'), 'Nouveau .html') },
+    { label: 'Autre fichier…', fn: () => (typeof newFile === 'function' ? newFile() : null) },
+  ];
+}
+
+function epOpenShortcutWizard(dir) {
+  openModal(`
+    <h3>Nouveau raccourci (.lnk)</h3>
+    <div class="ep-form">
+      <label>Emplacement de l’élément cible<input id="ep-lnk-target" placeholder="C:\\Chemin\\vers\\programme.exe ou dossier"></label>
+      <label>Nom du raccourci<input id="ep-lnk-name" placeholder="Mon raccourci"></label>
+      <label>Arguments (optionnel)<input id="ep-lnk-args" placeholder="--flag valeur"></label>
+      <label>Dossier de démarrage (optionnel)<input id="ep-lnk-wd" placeholder="Automatique si vide"></label>
+      <label>Commentaire (optionnel)<input id="ep-lnk-desc" placeholder=""></label>
+    </div>
+    <div class="modal-actions">
+      <button id="ep-lnk-cancel">Annuler</button>
+      <button class="primary" id="ep-lnk-ok">Créer le raccourci</button>
+    </div>
+  `);
+  const tEl = document.getElementById('ep-lnk-target');
+  const nEl = document.getElementById('ep-lnk-name');
+  tEl.focus();
+  tEl.addEventListener('input', () => {
+    if (!nEl.dataset.touched) {
+      const base = tEl.value.trim().replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '';
+      nEl.value = base.replace(/\.[^.]+$/, '');
+    }
+  });
+  nEl.addEventListener('input', () => { nEl.dataset.touched = '1'; });
+  document.getElementById('ep-lnk-cancel').onclick = closeModal;
+  document.getElementById('ep-lnk-ok').onclick = async () => {
+    const target = tEl.value.trim();
+    const name = nEl.value.trim() || 'Raccourci';
+    if (!target) { toast('Indiquez la cible du raccourci', 'error'); return; }
+    const sep = dir.endsWith('\\') ? '' : '\\';
+    const linkPath = `${dir}${sep}${name}.lnk`;
+    try {
+      await invoke('create_shortcut_custom', {
+        target,
+        linkPath,
+        args: document.getElementById('ep-lnk-args').value.trim() || null,
+        workingDir: document.getElementById('ep-lnk-wd').value.trim() || null,
+        description: document.getElementById('ep-lnk-desc').value.trim() || null,
+      });
+      closeModal();
+      toast(`Raccourci créé : ${name}.lnk`);
+      await refresh(true);
+    } catch (e) { toast(cleanError(e), 'error'); }
+  };
+}
+
+/* ---------------- Propriétés rapides & Attributs ---------------- */
+
+async function epOpenQuickProps(entries) {
+  if (!entries || !entries.length) return;
+  const one = entries.length === 1 ? entries[0] : null;
+  let attrs = null;
+  if (one) {
+    try { attrs = await invoke('get_file_attributes', { path: one.path }); } catch (_) {}
+  }
+  const totalSize = entries.reduce((acc, e) => acc + (e.size || 0), 0);
+  openModal(`
+    <h3>Propriétés rapides${one ? ` — ${esc(one.name)}` : ` (${entries.length} éléments)`}</h3>
+    <div class="ep-props-meta">
+      ${one ? `<div><span>Chemin</span><code class="ep-mono">${esc(one.path)}</code></div>` : ''}
+      <div><span>Type</span><strong>${one ? (one.is_dir ? 'Dossier' : (one.ext ? `Fichier ${one.ext.toUpperCase()}` : 'Fichier')) : `${entries.length} éléments`}</strong></div>
+      <div><span>Taille</span><strong>${typeof fmtSize === 'function' ? fmtSize(totalSize) : `${totalSize} o`}</strong></div>
+      ${one && one.modified ? `<div><span>Modifié</span><strong>${new Date(one.modified).toLocaleString('fr-FR')}</strong></div>` : ''}
+      ${one && one.created ? `<div><span>Créé</span><strong>${new Date(one.created).toLocaleString('fr-FR')}</strong></div>` : ''}
+    </div>
+    <div class="ep-attrs-box">
+      <h4>Attributs Windows</h4>
+      <div class="ep-attrs-grid">
+        <label><input type="checkbox" id="ep-a-ro" ${attrs?.readonly ? 'checked' : ''}> Lecture seule</label>
+        <label><input type="checkbox" id="ep-a-hid" ${attrs?.hidden ? 'checked' : ''}> Caché</label>
+        <label><input type="checkbox" id="ep-a-sys" ${attrs?.system ? 'checked' : ''}> Système</label>
+        <label><input type="checkbox" id="ep-a-arc" ${attrs?.archive ? 'checked' : ''}> Archive</label>
+      </div>
+      ${attrs?.blocked ? `
+        <div class="ep-blocked-banner">
+          <span>⚠ Fichier bloqué par Windows (téléchargé depuis Internet)</span>
+          <button id="ep-unblock-btn">Débloquer</button>
+        </div>` : ''}
+    </div>
+    <div class="modal-actions">
+      <button id="ep-win-props" title="Ouvrir la fenêtre Propriétés complète de Windows (Sécurité, Détails…)">Propriétés Windows…</button>
+      ${one && !one.is_dir && typeof openHashes === 'function' ? '<button id="ep-hash-btn">Empreintes (SHA/MD5)</button>' : ''}
+      <span class="grow"></span>
+      <button id="ep-props-cancel">Fermer</button>
+      <button class="primary" id="ep-props-apply">Appliquer les attributs</button>
+    </div>
+  `);
+
+  document.getElementById('ep-props-cancel').onclick = closeModal;
+  document.getElementById('ep-win-props').onclick = () => {
+    closeModal();
+    invoke('properties', { paths: entries.map((e) => e.path) }).catch((err) => toast(cleanError(err), 'error'));
+  };
+  document.getElementById('ep-hash-btn')?.addEventListener('click', () => {
+    closeModal();
+    openHashes(one);
+  });
+  document.getElementById('ep-unblock-btn')?.addEventListener('click', async (ev) => {
+    try {
+      await invoke('unblock_files', { paths: entries.map((e) => e.path) });
+      ev.target.closest('.ep-blocked-banner')?.remove();
+      toast('Fichier débloqué');
+    } catch (err) { toast(cleanError(err), 'error'); }
+  });
+  document.getElementById('ep-props-apply').onclick = async () => {
+    try {
+      await invoke('set_file_attributes', {
+        paths: entries.map((e) => e.path),
+        readonly: document.getElementById('ep-a-ro').checked,
+        hidden: document.getElementById('ep-a-hid').checked,
+        system: document.getElementById('ep-a-sys').checked,
+        archive: document.getElementById('ep-a-arc').checked,
+      });
+      closeModal();
+      toast('Attributs mis à jour');
+      await refresh(true);
+    } catch (err) { toast(cleanError(err), 'error'); }
+  };
+}
+
+/* ---------------- Suppression définitive (Maj+Suppr) ---------------- */
+
+function epPermanentDelete(entries) {
+  if (!entries || !entries.length) return;
+  const names = entries.slice(0, 5).map((e) => `<li>${esc(e.name)}</li>`).join('');
+  const extra = entries.length > 5 ? `<li>… et ${entries.length - 5} autre(s)</li>` : '';
+  openModal(`
+    <h3 style="color:#f87171">Supprimer définitivement ?</h3>
+    <p>Ces ${entries.length > 1 ? `${entries.length} éléments seront supprimés` : 'élément sera supprimé'} <strong>sans passer par la Corbeille</strong>. Cette action est irréversible.</p>
+    <ul class="ep-del-list">${names}${extra}</ul>
+    <div class="modal-actions">
+      <button id="ep-del-cancel">Annuler</button>
+      <button class="danger" id="ep-del-ok">Supprimer définitivement</button>
+    </div>
+  `);
+  document.getElementById('ep-del-cancel').onclick = closeModal;
+  const okBtn = document.getElementById('ep-del-ok');
+  okBtn.focus();
+  okBtn.onclick = async () => {
+    okBtn.disabled = true;
+    try {
+      const n = await invoke('delete_permanent', { paths: entries.map((e) => e.path) });
+      closeModal();
+      toast(`${n} élément(s) supprimé(s) définitivement`);
+      await refresh(true);
+    } catch (err) {
+      toast(cleanError(err), 'error');
+      okBtn.disabled = false;
+    }
+  };
+}
+
+/* ---------------- Sélection avancée & Cases à cocher ---------------- */
+
+function epInvertSelection() {
+  if (!tab || !tab.items) return;
+  const cur = new Set(tab.sel);
+  tab.sel.clear();
+  for (const e of tab.items) {
+    if (!cur.has(e.path)) tab.sel.add(e.path);
+  }
+  if (typeof syncSelectionUI === 'function') syncSelectionUI();
+  else if (typeof render === 'function') render();
+}
+
+function epSelectNone() {
+  if (!tab) return;
+  tab.sel.clear();
+  if (typeof syncSelectionUI === 'function') syncSelectionUI();
+  else if (typeof render === 'function') render();
+}
+
+function epSelectByPattern() {
+  if (!tab || !tab.items) return;
+  const pat = prompt('Sélectionner par motif (ex: *.png, IMG_*, *2026*) :', '*');
+  if (!pat) return;
+  const rx = new RegExp('^' + pat.trim().replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$', 'i');
+  tab.sel.clear();
+  let count = 0;
+  for (const e of tab.items) {
+    if (rx.test(e.name)) { tab.sel.add(e.path); count++; }
+  }
+  if (typeof syncSelectionUI === 'function') syncSelectionUI();
+  else if (typeof render === 'function') render();
+  toast(`${count} élément(s) sélectionné(s)`);
+}
+
+function epToggleCheckboxes() {
+  prefs.itemCheckboxes = !prefs.itemCheckboxes;
+  store.set('prefs', prefs);
+  document.body.classList.toggle('ep-checkboxes', !!prefs.itemCheckboxes);
+  toast(prefs.itemCheckboxes ? 'Cases à cocher activées' : 'Cases à cocher désactivées');
+}
+
+function epToggleExtensions() {
+  prefs.showExt = !prefs.showExt;
+  store.set('prefs', prefs);
+  if (typeof render === 'function') render();
+  toast(prefs.showExt ? 'Extensions de fichiers affichées' : 'Extensions de fichiers masquées');
+}
+
+/* ---------------- Modes d'affichage Explorer supplémentaires ---------------- */
+
+const EP_VIEW_MODES = [
+  { id: 'details', label: 'Détails', view: 'list', layout: '' },
+  { id: 'compact', label: 'Liste compacte', view: 'list', layout: 'ep-view-compact' },
+  { id: 'tiles', label: 'Mosaïques (Tiles)', view: 'grid', layout: 'ep-view-tiles' },
+  { id: 'content', label: 'Contenu', view: 'list', layout: 'ep-view-content' },
+  { id: 'icons-m', label: 'Icônes moyennes', view: 'grid', size: 96, layout: '' },
+  { id: 'icons-l', label: 'Grandes icônes', view: 'grid', size: 128, layout: '' },
+  { id: 'icons-xl', label: 'Très grandes icônes', view: 'grid', size: 192, layout: '' },
+];
+
+function epSetViewMode(modeId) {
+  const m = EP_VIEW_MODES.find((x) => x.id === modeId) || EP_VIEW_MODES[0];
+  prefs.epLayout = m.layout || '';
+  prefs.view = m.view;
+  if (m.size) prefs.iconSize = m.size;
+  store.set('prefs', prefs);
+  epApplyLayoutClass();
+  if (typeof setView === 'function') setView(m.view);
+  else if (typeof render === 'function') render();
+}
+
+function epApplyLayoutClass() {
+  document.body.classList.remove('ep-view-compact', 'ep-view-tiles', 'ep-view-content');
+  if (prefs.epLayout) document.body.classList.add(prefs.epLayout);
+  document.body.classList.toggle('ep-checkboxes', !!prefs.itemCheckboxes);
+}
+
+/* ---------------- Envoyer vers › ---------------- */
+
+function epSendToMenu(sel) {
+  const items = [
+    {
+      label: 'Bureau (créer un raccourci)',
+      fn: async () => {
+        try {
+          const desk = await invoke('desktop_path');
+          for (const e of sel) {
+            const stem = e.name.replace(/\.[^.]+$/, '') || e.name;
+            await invoke('create_shortcut', { target: e.path, linkPath: `${desk}\\${stem} - Raccourci.lnk` });
+          }
+          toast('Raccourci(s) créé(s) sur le Bureau');
+        } catch (err) { toast(cleanError(err), 'error'); }
+      },
+    },
+    {
+      label: 'Dossier compressé (.zip)',
+      fn: () => {
+        if (typeof archiveCreate === 'function') archiveCreate(sel.map((e) => e.path));
+        else toast('Utilisez Archiver / Compresser', 'info');
+      },
+    },
+  ];
+  // Ajouter Documents et lecteurs amovibles détectés
+  const docs = (typeof cachedPlaces !== 'undefined' ? cachedPlaces : []).find((p) => /documents/i.test(p.name));
+  if (docs) {
+    items.push({
+      label: 'Mes documents (copier)',
+      fn: () => {
+        if (typeof pasteWithPrompt === 'function') pasteWithPrompt(sel.map((e) => e.path), docs.path, false);
+      },
+    });
+  }
+  const removables = (window._epDrives || []).filter((d) => d.drive_type === 'removable');
+  if (removables.length) {
+    items.push('sep');
+    for (const d of removables) {
+      items.push({
+        label: `Clé / Disque ${d.label || 'Amovible'} (${d.letter}:)`,
+        fn: () => {
+          if (typeof pasteWithPrompt === 'function') pasteWithPrompt(sel.map((e) => e.path), d.path, false);
+        },
+      });
+    }
+  }
+  return items;
+}
+
+/* ---------------- Terminaux avancés ---------------- */
+
+function epTerminalMenu(dir) {
+  const go = (kind) => invoke('open_terminal_kind', { path: dir, kind }).catch((err) => toast(cleanError(err), 'error'));
+  return [
+    { label: 'Windows Terminal', fn: () => go('wt') },
+    { label: 'Windows Terminal (Admin)', fn: () => go('wt-admin') },
+    'sep',
+    { label: 'PowerShell', fn: () => go('powershell') },
+    { label: 'PowerShell (Admin)', fn: () => go('powershell-admin') },
+    'sep',
+    { label: 'Invite de commandes (CMD)', fn: () => go('cmd') },
+    { label: 'Invite de commandes (Admin)', fn: () => go('cmd-admin') },
+  ];
+}
+
+/* ---------------- Menu contextuel d'un lecteur ---------------- */
+
+function epDriveMenu(drive, x, y) {
+  const isRemovable = drive.drive_type === 'removable' || drive.drive_type === 'cdrom';
+  const items = [
+    { label: 'Ouvrir', fn: () => navigate(drive.path) },
+    { label: 'Ouvrir dans un nouvel onglet', fn: () => newTab(drive.path) },
+    'sep',
+  ];
+  if (isRemovable) {
+    items.push({
+      label: 'Éjecter',
+      fn: async () => {
+        try {
+          await invoke('eject_drive', { drive: drive.path });
+          toast(`${drive.letter}: éjecté en toute sécurité`);
+          if (typeof loadSidebar === 'function') loadSidebar();
+        } catch (err) { toast(cleanError(err), 'error'); }
+      },
+    });
+  }
+  items.push(
+    {
+      label: 'Nettoyage de disque',
+      fn: () => invoke('disk_cleanup', { drive: drive.path }).catch((err) => toast(cleanError(err), 'error')),
+    },
+    ...(drive.letter.toUpperCase() !== 'C' && drive.drive_type !== 'cdrom'
+      ? [{
+          label: 'Formater…',
+          fn: () => invoke('format_drive', { drive: drive.path }).catch((err) => toast(cleanError(err), 'error')),
+        }]
+      : []),
+    'sep',
+    {
+      label: 'Propriétés Windows',
+      fn: () => invoke('properties', { paths: [drive.path] }).catch((err) => toast(cleanError(err), 'error')),
+    }
+  );
+  showMenu(x, y, items);
+}
+
+/* ---------------- Arborescence dépliable dans la barre latérale ---------------- */
+
+function epEnhanceSidebarTree() {
+  const containers = [document.getElementById('nav-drives'), document.getElementById('nav-places')].filter(Boolean);
+  for (const box of containers) {
+    box.querySelectorAll('.nav-item[data-path]').forEach((btn) => {
+      const p = btn.dataset.path;
+      if (!p || p.startsWith('::') || btn.dataset.epTree) return;
+      btn.dataset.epTree = '1';
+      const chev = document.createElement('span');
+      chev.className = 'ep-tree-chev';
+      chev.textContent = '▸';
+      chev.title = 'Déplier les sous-dossiers';
+      btn.prepend(chev);
+      chev.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        ev.preventDefault();
+        epToggleTreeNode(btn, p, 1);
+      });
+    });
+  }
+}
+
+async function epToggleTreeNode(btn, path, depth) {
+  const chev = btn.querySelector('.ep-tree-chev');
+  let sub = btn.nextElementSibling;
+  if (sub && sub.classList.contains('ep-tree-children') && sub.dataset.parent === path) {
+    const open = !sub.hidden;
+    sub.hidden = open;
+    if (chev) chev.textContent = open ? '▸' : '▾';
+    return;
+  }
+  if (chev) chev.textContent = '▾';
+  sub = document.createElement('div');
+  sub.className = 'ep-tree-children';
+  sub.dataset.parent = path;
+  sub.innerHTML = '<div class="ep-tree-loading">Chargement…</div>';
+  btn.insertAdjacentElement('afterend', sub);
+  try {
+    const dirs = await invoke('list_subfolders', { path, showHidden: !!prefs.showHidden });
+    if (!dirs.length) {
+      sub.innerHTML = '<div class="ep-tree-empty">Aucun sous-dossier</div>';
+      return;
+    }
+    sub.innerHTML = '';
+    for (const d of dirs.slice(0, 120)) {
+      const row = document.createElement('button');
+      row.className = 'nav-item ep-tree-node';
+      row.dataset.path = d.path;
+      row.style.paddingLeft = `${10 + depth * 14}px`;
+      row.innerHTML = `${d.has_children ? '<span class="ep-tree-chev" title="Déplier">▸</span>' : '<span class="ep-tree-spacer"></span>'}<span class="ep-tree-lbl">${esc(d.name)}</span>`;
+      row.addEventListener('click', () => navigate(d.path));
+      const c = row.querySelector('.ep-tree-chev');
+      if (c) {
+        c.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          ev.preventDefault();
+          epToggleTreeNode(row, d.path, depth + 1);
+        });
+      }
+      sub.append(row);
+    }
+  } catch (_) {
+    sub.innerHTML = '<div class="ep-tree-empty">Accès refusé</div>';
+  }
+}
+
+/* ---------------- Chevrons du fil d'Ariane (sous-dossiers frères) ---------------- */
+
+function epEnhanceCrumbs() {
+  const crumbs = document.getElementById('crumbs');
+  if (!crumbs) return;
+  const parts = [...crumbs.querySelectorAll('button[data-path]')];
+  crumbs.querySelectorAll('.sep, .crumb-sep').forEach((sep, idx) => {
+    if (sep.dataset.epBound) return;
+    sep.dataset.epBound = '1';
+    const parentBtn = parts[idx];
+    const parentPath = parentBtn?.dataset.path;
+    if (!parentPath || parentPath.startsWith('::')) return;
+    sep.classList.add('ep-crumb-chev');
+    sep.title = 'Afficher les sous-dossiers';
+    sep.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      const rect = sep.getBoundingClientRect();
+      try {
+        const dirs = await invoke('list_subfolders', { path: parentPath, showHidden: !!prefs.showHidden });
+        if (!dirs.length) { toast('Aucun sous-dossier'); return; }
+        showMenu(rect.left, rect.bottom + 4, dirs.slice(0, 45).map((d) => ({
+          label: d.name,
+          fn: () => navigate(d.path),
+        })));
+      } catch (err) { toast(cleanError(err), 'error'); }
+    });
+  });
+}
+
+/* ---------------- Puces de filtres de recherche & Recherche dans le contenu ---------------- */
+
+function epInitSearchChips() {
+  const toolbar = document.querySelector('header.toolbar');
+  const searchInput = document.getElementById('search');
+  if (!toolbar || !searchInput || document.getElementById('ep-search-chips')) return;
+
+  const bar = document.createElement('div');
+  bar.id = 'ep-search-chips';
+  bar.className = 'ep-search-chips';
+  bar.hidden = true;
+  const chips = [
+    ['type:image', 'Images'],
+    ['type:video', 'Vidéos'],
+    ['type:audio', 'Audio'],
+    ['type:doc', 'Documents'],
+    ['type:archive', 'Archives'],
+    ['date:<1j', 'Aujourd’hui'],
+    ['date:<7j', '7 jours'],
+    ['date:<30j', '30 jours'],
+    ['size:>10mo', '> 10 Mo'],
+    ['size:>100mo', '> 100 Mo'],
+    ['size:>1go', '> 1 Go'],
+  ];
+  bar.innerHTML = `
+    <span class="ep-chip-lbl">Filtres :</span>
+    ${chips.map(([q, lbl]) => `<button type="button" class="ep-chip" data-q="${q}">${lbl}</button>`).join('')}
+    <span class="grow"></span>
+    <button type="button" class="ep-chip ep-chip-accent" id="ep-content-search" title="Rechercher le texte saisi à l’intérieur des fichiers texte/code du dossier">Dans le contenu</button>
+  `;
+  toolbar.insertAdjacentElement('afterend', bar);
+
+  const toggleBar = () => {
+    bar.hidden = !(document.activeElement === searchInput || searchInput.value.trim().length > 0);
+  };
+  searchInput.addEventListener('focus', toggleBar);
+  searchInput.addEventListener('input', toggleBar);
+  searchInput.addEventListener('blur', () => setTimeout(() => {
+    if (!bar.contains(document.activeElement) && !searchInput.value.trim()) bar.hidden = true;
+  }, 180));
+
+  bar.addEventListener('click', (ev) => {
+    const chip = ev.target.closest('.ep-chip[data-q]');
+    if (chip) {
+      const token = chip.dataset.q;
+      const cur = searchInput.value.trim();
+      if (cur.includes(token)) {
+        searchInput.value = cur.replace(token, '').replace(/\s+/g, ' ').trim();
+      } else {
+        searchInput.value = cur ? `${cur} ${token}` : token;
+      }
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      searchInput.focus();
+      return;
+    }
+    if (ev.target.id === 'ep-content-search') {
+      epRunContentSearch(searchInput.value.trim());
+    }
+  });
+}
+
+async function epRunContentSearch(query) {
+  if (!query) { toast('Saisissez un texte à rechercher dans les fichiers'); return; }
+  if (!tab || tab.path === HOME || tab.virtual) { toast('Ouvrez un dossier pour rechercher dans son contenu'); return; }
+  toast(`Recherche dans le contenu pour « ${query} »…`);
+  try {
+    const hits = await invoke('search_content', { root: tab.path, query, maxResults: 100 });
+    if (!hits.length) { toast('Aucune correspondance trouvée dans le contenu des fichiers'); return; }
+    openModal(`
+      <h3>Résultats dans le contenu (${hits.length}) — « ${esc(query)} »</h3>
+      <div class="ep-content-hits">
+        ${hits.map((h, i) => `
+          <button class="ep-hit-row" data-hi="${i}">
+            <div class="ep-hit-top"><strong>${esc(h.name)}</strong><span>ligne ${h.line}</span></div>
+            <div class="ep-hit-snip">${esc(h.snippet)}</div>
+            <div class="ep-hit-path">${esc(h.path)}</div>
+          </button>
+        `).join('')}
+      </div>
+      <div class="modal-actions"><button id="ep-hits-close">Fermer</button></div>
+    `);
+    document.getElementById('ep-hits-close').onclick = closeModal;
+    document.querySelectorAll('.ep-hit-row').forEach((b) => {
+      b.onclick = () => {
+        const h = hits[+b.dataset.hi];
+        closeModal();
+        invoke('open_path', { path: h.path }).catch((err) => toast(cleanError(err), 'error'));
+      };
+    });
+  } catch (err) { toast(cleanError(err), 'error'); }
+}
+
+/* ---------------- Fichiers récents sur l'Accueil ---------------- */
+
+async function epAppendRecentToHome() {
+  if (!tab || tab.path !== HOME) return;
+  const content = document.getElementById('content');
+  if (!content || content.querySelector('#ep-recent-sec')) return;
+  try {
+    const recent = await invoke('list_recent_files', { limit: 16 });
+    if (!recent || !recent.length || !tab || tab.path !== HOME) return;
+    const sec = document.createElement('section');
+    sec.id = 'ep-recent-sec';
+    sec.className = 'home-section ep-recent-sec';
+    sec.innerHTML = `
+      <h2 class="home-title">Fichiers récents</h2>
+      <div class="ep-recent-grid">
+        ${recent.map((r, i) => `
+          <button class="ep-recent-card" data-ri="${i}" title="${esc(r.path)}">
+            <span class="ep-recent-ico">${r.is_dir ? '📁' : '📄'}</span>
+            <span class="ep-recent-info">
+              <strong>${esc(r.name)}</strong>
+              <small>${esc(r.path.split(/[\\/]/).slice(0, -1).join('\\'))}</small>
+            </span>
+          </button>
+        `).join('')}
+      </div>
+    `;
+    content.append(sec);
+    sec.querySelectorAll('.ep-recent-card').forEach((b) => {
+      const r = recent[+b.dataset.ri];
+      b.onclick = () => {
+        if (r.is_dir) navigate(r.path);
+        else invoke('open_path', { path: r.path }).catch((err) => toast(cleanError(err), 'error'));
+      };
+      b.oncontextmenu = (ev) => {
+        ev.preventDefault();
+        const dir = r.path.split(/[\\/]/).slice(0, -1).join('\\');
+        showMenu(ev.clientX, ev.clientY, [
+          { label: 'Ouvrir', fn: () => (r.is_dir ? navigate(r.path) : invoke('open_path', { path: r.path })) },
+          { label: 'Ouvrir l’emplacement du fichier', fn: () => navigate(dir) },
+          { label: 'Propriétés Windows', fn: () => invoke('properties', { paths: [r.path] }) },
+        ]);
+      };
+    });
+  } catch (_) {}
+}
+
+/* ---------------- Branches & Hooks sur Kane Explorer ---------------- */
+
+(function initExplorerPlus() {
+  epApplyLayoutClass();
+  epInitSearchChips();
+
+  // Mettre en cache les lecteurs avec leur drive_type pour Envoyer vers & clic droit
+  async function refreshDriveCache() {
+    try { window._epDrives = await invoke('drives'); } catch (_) {}
+  }
+  refreshDriveCache();
+
+  // Clic droit sur les lecteurs (sidebar & Accueil)
+  document.addEventListener('contextmenu', (ev) => {
+    const driveEl = ev.target.closest('#nav-drives .nav-item[data-path], .drive-card[data-path]');
+    if (!driveEl) return;
+    const p = driveEl.dataset.path;
+    const d = (window._epDrives || []).find((x) => x.path.toLowerCase() === p?.toLowerCase());
+    if (d) {
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      epDriveMenu(d, ev.clientX, ev.clientY);
+    }
+  }, true);
+
+  // Clic droit sur le bouton « Nouveau » de la barre d'action -> menu Nouveau structuré
+  const btnNew = document.getElementById('act-newfolder');
+  if (btnNew) {
+    btnNew.title = 'Nouveau dossier (Ctrl+Maj+N) · Clic droit : menu Nouveau';
+    btnNew.addEventListener('contextmenu', (ev) => {
+      if (!tab || tab.path === HOME || tab.virtual) return;
+      ev.preventDefault();
+      const r = btnNew.getBoundingClientRect();
+      showMenu(r.left, r.bottom + 4, epNewMenu(tab.path));
+    });
+  }
+
+  // Clic droit sur le bouton Terminal -> menu Terminaux (WT, PowerShell, CMD, Admin)
+  const btnTerm = document.getElementById('act-terminal');
+  if (btnTerm) {
+    btnTerm.title = 'Ouvrir dans le Terminal · Clic droit : choisir (PowerShell, CMD, Admin)';
+    btnTerm.addEventListener('contextmenu', (ev) => {
+      const dir = tab && tab.path !== HOME && !tab.virtual ? tab.path : 'C:\\';
+      ev.preventDefault();
+      const r = btnTerm.getBoundingClientRect();
+      showMenu(r.left, r.bottom + 4, epTerminalMenu(dir));
+    });
+  }
+
+  // Clic droit sur Précédent / Suivant -> historique de l'onglet
+  const bindHistMenu = (id, forward) => {
+    const b = document.getElementById(id);
+    if (!b) return;
+    b.addEventListener('contextmenu', (ev) => {
+      if (!tab || !tab.hist) return;
+      ev.preventDefault();
+      const list = forward ? tab.hist.slice(tab.hi + 1) : tab.hist.slice(0, tab.hi).reverse();
+      if (!list.length) return;
+      const r = b.getBoundingClientRect();
+      showMenu(r.left, r.bottom + 4, list.slice(0, 20).map((p, idx) => ({
+        label: p === HOME ? 'Accueil' : p,
+        fn: () => {
+          tab.hi = forward ? tab.hi + 1 + idx : tab.hi - 1 - idx;
+          navigate(p, true);
+        },
+      })));
+    });
+  };
+  bindHistMenu('btn-back', false);
+  bindHistMenu('btn-forward', true);
+
+  // Enrichir le menu contextuel d'élément
+  if (typeof featureItemMenu === 'function') {
+    const baseItem = featureItemMenu;
+    featureItemMenu = function (sel, one) {
+      const out = baseItem(sel, one) || [];
+      const extra = [];
+      if (one && !one.is_dir) {
+        const ext = (one.ext || '').toLowerCase();
+        if (typeof PE_EDITABLE_EXT !== 'undefined' && PE_EDITABLE_EXT.has(ext) && typeof openPhotoEditor === 'function') {
+          extra.push({ label: 'Modifier / Retoucher la photo', fn: () => openPhotoEditor(one) });
+        }
+        if (EP_ADMIN_EXT.has(ext)) {
+          extra.push({
+            label: 'Exécuter en tant qu’administrateur',
+            fn: () => invoke('run_as_admin', { path: one.path }).catch((err) => toast(cleanError(err), 'error')),
+          });
+        }
+        if (EP_MOUNT_EXT.has(ext)) {
+          extra.push({
+            label: 'Monter l’image disque',
+            fn: async () => {
+              try {
+                const drv = await invoke('mount_disk_image', { path: one.path });
+                toast(drv ? `Montée sur ${drv}` : 'Image disque montée');
+                refreshDriveCache();
+                if (typeof loadSidebar === 'function') loadSidebar();
+                if (drv) navigate(drv);
+              } catch (err) { toast(cleanError(err), 'error'); }
+            },
+          });
+        }
+        if (EP_PRINT_EXT.has(ext)) {
+          extra.push({
+            label: 'Imprimer',
+            fn: () => invoke('print_file', { path: one.path }).catch((err) => toast(cleanError(err), 'error')),
+          });
+        }
+      }
+      extra.push({
+        label: 'Envoyer vers',
+        kbd: '›',
+        fn: () => showMenu(menuPos.x + 6, menuPos.y + 6, epSendToMenu(sel)),
+      });
+      extra.push({
+        label: 'Propriétés rapides & Attributs…',
+        fn: () => epOpenQuickProps(sel),
+      });
+      extra.push({
+        label: 'Supprimer définitivement',
+        kbd: 'Maj+Suppr',
+        danger: true,
+        fn: () => epPermanentDelete(sel),
+      });
+      return [...extra, 'sep', ...out];
+    };
+  }
+
+  // Enrichir le menu contextuel dans le vide
+  if (typeof featureBlankMenu === 'function') {
+    const baseBlank = featureBlankMenu;
+    featureBlankMenu = function () {
+      const out = baseBlank() || [];
+      const dir = tab?.path;
+      const canWrite = dir && dir !== HOME && !tab.virtual;
+      const extra = [];
+      if (canWrite) {
+        extra.push({
+          label: 'Nouveau',
+          kbd: '›',
+          fn: () => showMenu(menuPos.x + 6, menuPos.y + 6, epNewMenu(dir)),
+        });
+        extra.push({
+          label: 'Coller le raccourci',
+          fn: async () => {
+            try {
+              const res = await invoke('paste_shortcut', { dir });
+              toast(`${res.length} raccourci(s) collé(s)`);
+              await refresh(true);
+            } catch (err) { toast(cleanError(err), 'error'); }
+          },
+        });
+        extra.push({
+          label: 'Ouvrir dans le terminal',
+          kbd: '›',
+          fn: () => showMenu(menuPos.x + 6, menuPos.y + 6, epTerminalMenu(dir)),
+        });
+      }
+      extra.push({
+        label: 'Affichage Explorer',
+        kbd: '›',
+        fn: () => showMenu(menuPos.x + 6, menuPos.y + 6, [
+          ...EP_VIEW_MODES.map((m) => ({
+            label: `${(prefs.epLayout === m.layout && prefs.view === m.view) ? '✓ ' : ''}${m.label}`,
+            fn: () => epSetViewMode(m.id),
+          })),
+          'sep',
+          { label: `${prefs.showExt ? '✓ ' : ''}Extensions de fichiers`, fn: epToggleExtensions },
+          { label: `${prefs.itemCheckboxes ? '✓ ' : ''}Cases à cocher des éléments`, fn: epToggleCheckboxes },
+          { label: `${prefs.showHidden ? '✓ ' : ''}Éléments masqués`, kbd: 'Ctrl+H', fn: () => document.getElementById('act-hidden')?.click() },
+        ]),
+      });
+      extra.push({
+        label: 'Sélection',
+        kbd: '›',
+        fn: () => showMenu(menuPos.x + 6, menuPos.y + 6, [
+          { label: 'Tout sélectionner', kbd: 'Ctrl+A', fn: () => { tab?.items?.forEach((e) => tab.sel.add(e.path)); if (typeof render === 'function') render(); } },
+          { label: 'Ne rien sélectionner', fn: epSelectNone },
+          { label: 'Inverser la sélection', fn: epInvertSelection },
+          { label: 'Sélectionner par motif…', fn: epSelectByPattern },
+        ]),
+      });
+      if (typeof redoLabel === 'function' && redoLabel()) {
+        extra.push({ label: `Rétablir : ${redoLabel()}`, kbd: 'Ctrl+Y', fn: () => redoLast() });
+      }
+      return [...extra, 'sep', ...out];
+    };
+  }
+
+  // Raccourci Maj+Suppr (suppression définitive)
+  document.addEventListener('keydown', (ev) => {
+    if (!ev.shiftKey || ev.ctrlKey || ev.altKey || ev.key !== 'Delete') return;
+    if (ev.target.closest('input, textarea') || !modal.hidden || !viewerEl.hidden) return;
+    if (!tab || tab.path === HOME || tab.virtual) return;
+    const sel = typeof selectedEntries === 'function' ? selectedEntries() : [];
+    if (!sel.length) return;
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    epPermanentDelete(sel);
+  }, true);
+
+  // Observer les mises à jour de la sidebar, du fil d'Ariane et de l'Accueil
+  const navDrives = document.getElementById('nav-drives');
+  const navPlaces = document.getElementById('nav-places');
+  const crumbsEl = document.getElementById('crumbs');
+  const contentEl = document.getElementById('content');
+
+  if (navDrives) new MutationObserver(() => { epEnhanceSidebarTree(); refreshDriveCache(); }).observe(navDrives, { childList: true });
+  if (navPlaces) new MutationObserver(() => epEnhanceSidebarTree()).observe(navPlaces, { childList: true });
+  if (crumbsEl) new MutationObserver(() => epEnhanceCrumbs()).observe(crumbsEl, { childList: true });
+  if (contentEl) new MutationObserver(() => {
+    if (tab && tab.path === HOME) epAppendRecentToHome();
+  }).observe(contentEl, { childList: true });
+
+  // Premier passage après chargement initial
+  setTimeout(() => {
+    epEnhanceSidebarTree();
+    epEnhanceCrumbs();
+    if (tab && tab.path === HOME) epAppendRecentToHome();
+  }, 450);
+})();

@@ -4,21 +4,36 @@
    rangement, ZIP, extraction. La pile est propre à chaque fenêtre. */
 
 const undoStack = [];
+const redoStack = [];
 const UNDO_MAX = 30;
 
-function pushUndo(label, fn) {
-  undoStack.push({ label, fn });
+function pushUndo(label, fn, redoFn) {
+  undoStack.push({ label, fn, redoFn });
   if (undoStack.length > UNDO_MAX) undoStack.shift();
+  redoStack.length = 0;
 }
 
 const undoLabel = () => (undoStack.length ? undoStack[undoStack.length - 1].label : '');
+const redoLabel = () => (redoStack.length ? redoStack[redoStack.length - 1].label : '');
 
 async function undoLast() {
   const u = undoStack.pop();
   if (!u) { toast('Rien à annuler'); return; }
   try {
     await u.fn();
+    if (u.redoFn) redoStack.push(u);
     toast(`Annulé : ${u.label}`);
+  } catch (e) { toast(cleanError(e), 'error'); }
+  if (tab && tab.path !== HOME && !tab.virtual) await refresh(true);
+}
+
+async function redoLast() {
+  const r = redoStack.pop();
+  if (!r || !r.redoFn) { toast('Rien à rétablir'); return; }
+  try {
+    await r.redoFn();
+    undoStack.push(r);
+    toast(`Rétabli : ${r.label}`);
   } catch (e) { toast(cleanError(e), 'error'); }
   if (tab && tab.path !== HOME && !tab.virtual) await refresh(true);
 }
@@ -62,10 +77,16 @@ function recordPaste(sources, created, moved, label) {
   pushUndo(label, () => (moved && created.ops ? undoMoves(created) : undoCopies(created)));
 }
 
-// Ctrl+Z (hors champs de saisie, boîtes de dialogue et visionneuse)
+// Ctrl+Z / Ctrl+Y / Ctrl+Maj+Z (hors champs de saisie, boîtes de dialogue et visionneuse)
 document.addEventListener('keydown', (ev) => {
-  if (!ev.ctrlKey || ev.shiftKey || ev.altKey || ev.key.toLowerCase() !== 'z') return;
+  if (!ev.ctrlKey || ev.altKey) return;
   if (ev.target.closest('input, textarea') || !modal.hidden || !viewerEl.hidden) return;
-  ev.preventDefault();
-  undoLast();
+  const k = ev.key.toLowerCase();
+  if (k === 'z' && !ev.shiftKey) {
+    ev.preventDefault();
+    undoLast();
+  } else if ((k === 'y' && !ev.shiftKey) || (k === 'z' && ev.shiftKey)) {
+    ev.preventDefault();
+    redoLast();
+  }
 });

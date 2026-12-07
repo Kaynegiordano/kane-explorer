@@ -1229,7 +1229,7 @@ pub fn media_props(path: &str) -> Result<Vec<(String, String)>> {
     use windows::Win32::Storage::EnhancedStorage::*;
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PSFormatForDisplayAlloc, SHGetPropertyStoreFromParsingName, GPS_DEFAULT, PDFF_DEFAULT};
-    let keys: [(&str, PROPERTYKEY); 16] = [
+    let keys: [(&str, PROPERTYKEY); 24] = [
         ("Durée", PKEY_Media_Duration),
         ("Largeur", PKEY_Video_FrameWidth),
         ("Hauteur", PKEY_Video_FrameHeight),
@@ -1243,9 +1243,17 @@ pub fn media_props(path: &str) -> Result<Vec<(String, String)>> {
         ("Titre", PKEY_Title),
         ("Artiste", PKEY_Music_Artist),
         ("Album", PKEY_Music_AlbumTitle),
-        ("Appareil", PKEY_Photo_CameraModel),
-        ("Prise de vue", PKEY_Photo_DateTaken),
         ("Dimensions", PKEY_Image_Dimensions),
+        ("Prise de vue", PKEY_Photo_DateTaken),
+        ("Marque", PKEY_Photo_CameraManufacturer),
+        ("Appareil", PKEY_Photo_CameraModel),
+        ("Ouverture", PKEY_Photo_FNumber),
+        ("Temps d'exposition", PKEY_Photo_ExposureTime),
+        ("Sensibilité ISO", PKEY_Photo_ISOSpeed),
+        ("Focale", PKEY_Photo_FocalLength),
+        ("Flash", PKEY_Photo_Flash),
+        ("Profondeur", PKEY_Image_BitDepth),
+        ("Orientation", PKEY_Photo_OrientationText),
     ];
     let _com = ComGuard::mta();
     unsafe {

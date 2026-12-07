@@ -301,6 +301,222 @@ pub fn similar_images(dir: &Path, recursive: bool, progress: &(dyn Fn(usize, usi
     out
 }
 
+/* ---------------- Éditeur photo intégré (lecture, sauvegarde, rotation rapide) ---------------- */
+
+#[derive(serde::Serialize)]
+pub struct EditableImage {
+    pub width: u32,
+    pub height: u32,
+    pub format: String,
+    pub data_url: String,
+}
+
+fn b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
+    let clean = s.split_once(',').map(|(_, rest)| rest).unwrap_or(s);
+    let mut lut = [255u8; 256];
+    for (i, &c) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".iter().enumerate() {
+        lut[c as usize] = i as u8;
+    }
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for &b in clean.as_bytes() {
+        if b == b'=' {
+            break;
+        }
+        let v = lut[b as usize];
+        if v == 255 {
+            if b.is_ascii_whitespace() {
+                continue;
+            }
+            return Err("Données image base64 invalides".into());
+        }
+        buf = (buf << 6) | (v as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// Charge une image en data URL prête pour l'éditeur canvas (sans blocage CORS, y compris HEIC/TIFF/AVIF).
+pub fn read_image_for_edit(path: &Path) -> Result<EditableImage, String> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let web_mime = match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    };
+    if let Some(mime) = web_mime {
+        let bytes = fs::read(path).map_err(|e| format!("Lecture impossible : {e}"))?;
+        let (w, h) = image::image_dimensions(path).unwrap_or((0, 0));
+        return Ok(EditableImage {
+            width: w,
+            height: h,
+            format: if ext == "jpeg" { "jpg".into() } else { ext },
+            data_url: format!("data:{mime};base64,{}", b64_encode(&bytes)),
+        });
+    }
+    let img = crate::heif::open_any(path)?;
+    let (w, h) = (img.width(), img.height());
+    let mut buf = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut buf), ImageFormat::Png)
+        .map_err(|e| format!("Encodage aperçu impossible : {e}"))?;
+    Ok(EditableImage {
+        width: w,
+        height: h,
+        format: "png".into(),
+        data_url: format!("data:image/png;base64,{}", b64_encode(&buf)),
+    })
+}
+
+/// Enregistre l'image retouchée (écrasement atomique ou copie unique « nom_modifie.ext »).
+pub fn save_edited_image(
+    path: &Path,
+    data_b64: &str,
+    format: Option<&str>,
+    quality: u8,
+    overwrite: bool,
+    out_for: impl Fn(&Path, &str) -> PathBuf,
+) -> Result<PathBuf, String> {
+    let raw = b64_decode(data_b64)?;
+    let orig_ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase();
+    let target_ext = match format.map(|f| f.to_ascii_lowercase()).as_deref() {
+        Some("jpg") | Some("jpeg") => "jpg",
+        Some("png") => "png",
+        Some("webp") => "webp",
+        Some("bmp") => "bmp",
+        _ => match orig_ext.as_str() {
+            "jpg" | "jpeg" => "jpg",
+            "webp" => "webp",
+            "bmp" => "bmp",
+            _ => "png",
+        },
+    };
+    let q = quality.clamp(10, 100);
+    // Décode l'image envoyée par le canvas (souvent PNG ou JPEG) et réencode au format/qualité choisis
+    let img = image::load_from_memory(&raw).map_err(|e| format!("Image éditée illisible : {e}"))?;
+    let mut encoded = Vec::new();
+    match target_ext {
+        "jpg" => {
+            let rgb = img.to_rgb8();
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, q);
+            enc.encode(rgb.as_raw(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
+                .map_err(|e| format!("Encodage JPEG : {e}"))?;
+        }
+        "webp" => {
+            img.write_to(&mut std::io::Cursor::new(&mut encoded), ImageFormat::WebP)
+                .map_err(|e| format!("Encodage WebP : {e}"))?;
+        }
+        "bmp" => {
+            img.write_to(&mut std::io::Cursor::new(&mut encoded), ImageFormat::Bmp)
+                .map_err(|e| format!("Encodage BMP : {e}"))?;
+        }
+        _ => {
+            img.write_to(&mut std::io::Cursor::new(&mut encoded), ImageFormat::Png)
+                .map_err(|e| format!("Encodage PNG : {e}"))?;
+        }
+    }
+
+    let parent = path.parent().ok_or("Dossier parent introuvable")?;
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
+    let dest = if overwrite && (target_ext == orig_ext || (target_ext == "jpg" && orig_ext == "jpeg")) {
+        path.to_path_buf()
+    } else if overwrite {
+        parent.join(format!("{stem}.{target_ext}"))
+    } else {
+        out_for(parent, &format!("{stem}_modifie.{target_ext}"))
+    };
+
+    // Écriture atomique via fichier temporaire
+    let tmp = parent.join(format!(".kane_edit_{}_{}.tmp", std::process::id(), std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)));
+    fs::write(&tmp, &encoded).map_err(|e| format!("Écriture impossible : {e}"))?;
+    if let Err(e) = fs::rename(&tmp, &dest) {
+        // Fallback si rename échoue (ex: fichier cible verrouillé brièvement)
+        let res = fs::write(&dest, &encoded);
+        let _ = fs::remove_file(&tmp);
+        res.map_err(|_| format!("Enregistrement impossible : {e}"))?;
+    }
+    Ok(dest)
+}
+
+/// Rotation 90° / 180° / 270° ou miroir H/V directement sur le fichier (depuis la visionneuse).
+pub fn quick_transform_image(path: &Path, op: &str, overwrite: bool, out_for: impl Fn(&Path, &str) -> PathBuf) -> Result<PathBuf, String> {
+    let img = crate::heif::open_any(path)?;
+    let out_img = match op {
+        "rot90" => img.rotate90(),
+        "rot270" => img.rotate270(),
+        "rot180" => img.rotate180(),
+        "fliph" => img.fliph(),
+        "flipv" => img.flipv(),
+        _ => return Err(format!("Transformation inconnue : {op}")),
+    };
+    let orig_ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase();
+    let target_ext = match orig_ext.as_str() {
+        "jpg" | "jpeg" => "jpg",
+        "webp" => "webp",
+        "bmp" => "bmp",
+        _ => "png",
+    };
+    let mut encoded = Vec::new();
+    match target_ext {
+        "jpg" => {
+            let rgb = out_img.to_rgb8();
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 93);
+            enc.encode(rgb.as_raw(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
+                .map_err(|e| format!("Encodage JPEG : {e}"))?;
+        }
+        "webp" => {
+            out_img.write_to(&mut std::io::Cursor::new(&mut encoded), ImageFormat::WebP)
+                .map_err(|e| format!("Encodage WebP : {e}"))?;
+        }
+        "bmp" => {
+            out_img.write_to(&mut std::io::Cursor::new(&mut encoded), ImageFormat::Bmp)
+                .map_err(|e| format!("Encodage BMP : {e}"))?;
+        }
+        _ => {
+            out_img.write_to(&mut std::io::Cursor::new(&mut encoded), ImageFormat::Png)
+                .map_err(|e| format!("Encodage PNG : {e}"))?;
+        }
+    }
+    let parent = path.parent().ok_or("Dossier parent introuvable")?;
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
+    let dest = if overwrite && (target_ext == orig_ext || (target_ext == "jpg" && orig_ext == "jpeg")) {
+        path.to_path_buf()
+    } else {
+        out_for(parent, &format!("{stem}_rot.{target_ext}"))
+    };
+    let tmp = parent.join(format!(".kane_rot_{}_{}.tmp", std::process::id(), std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)));
+    fs::write(&tmp, &encoded).map_err(|e| format!("Écriture impossible : {e}"))?;
+    if let Err(e) = fs::rename(&tmp, &dest) {
+        let res = fs::write(&dest, &encoded);
+        let _ = fs::remove_file(&tmp);
+        res.map_err(|_| format!("Enregistrement impossible : {e}"))?;
+    }
+    Ok(dest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

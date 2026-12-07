@@ -33,6 +33,7 @@ mod archivers;
 mod netplaces;
 #[cfg(windows)]
 mod dropstage;
+mod explorer_plus;
 
 #[derive(Serialize)]
 struct Entry {
@@ -67,6 +68,8 @@ struct Drive {
     /// Lecteur réseau : son chemin (\\NAS\Photos), sinon absent (1.27.0)
     #[serde(skip_serializing_if = "Option::is_none")]
     remote: Option<String>,
+    /// Type de lecteur : fixed, removable, cdrom, network, ramdisk, unknown
+    drive_type: String,
 }
 
 #[derive(Serialize)]
@@ -388,7 +391,11 @@ async fn drives() -> Vec<Drive> {
                 let remote = netplaces::remote_of(&path);
                 #[cfg(not(windows))]
                 let remote = None;
-                Drive { letter: path[..1].to_string(), label, path, total, free, remote }
+                #[cfg(windows)]
+                let drive_type = explorer_plus::drive_type_str(&path).to_string();
+                #[cfg(not(windows))]
+                let drive_type = "fixed".to_string();
+                Drive { letter: path[..1].to_string(), label, path, total, free, remote, drive_type }
             })
             .collect()
     })
@@ -2797,6 +2804,191 @@ async fn native_preview_close(window: WebviewWindow) -> Result<(), String> {
     on_main(&window, |_| win::native_preview_close()).await
 }
 
+/* ---------- Éditeur photo intégré & Parité Explorateur Windows ---------- */
+
+#[tauri::command]
+async fn read_image_for_edit(path: String) -> Result<imgtools::EditableImage, String> {
+    blocking(move || imgtools::read_image_for_edit(Path::new(&path))).await?
+}
+
+#[tauri::command]
+async fn save_edited_image(
+    path: String,
+    data_b64: String,
+    format: Option<String>,
+    quality: Option<u8>,
+    overwrite: Option<bool>,
+) -> Result<String, String> {
+    blocking(move || {
+        let out = imgtools::save_edited_image(
+            Path::new(&path),
+            &data_b64,
+            format.as_deref(),
+            quality.unwrap_or(92),
+            overwrite.unwrap_or(false),
+            |d, n| unique_path(d, n, false),
+        )?;
+        Ok(out.to_string_lossy().into_owned())
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn quick_transform_image(path: String, op: String, overwrite: Option<bool>) -> Result<String, String> {
+    blocking(move || {
+        let out = imgtools::quick_transform_image(
+            Path::new(&path),
+            &op,
+            overwrite.unwrap_or(true),
+            |d, n| unique_path(d, n, false),
+        )?;
+        Ok(out.to_string_lossy().into_owned())
+    })
+    .await?
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn run_as_admin(path: String) -> Result<(), String> {
+    blocking(move || explorer_plus::run_as_admin(&path)).await?
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn print_file(path: String) -> Result<(), String> {
+    blocking(move || explorer_plus::print_file(&path)).await?
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn open_terminal_kind(path: String, kind: String) -> Result<(), String> {
+    blocking(move || explorer_plus::open_terminal_kind(&path, &kind)).await?
+}
+
+#[tauri::command]
+async fn delete_permanent(paths: Vec<String>) -> Result<usize, String> {
+    blocking(move || explorer_plus::delete_permanent(&paths)).await?
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn get_file_attributes(path: String) -> Result<explorer_plus::FileAttrs, String> {
+    blocking(move || explorer_plus::get_file_attributes(&path)).await?
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn set_file_attributes(
+    paths: Vec<String>,
+    readonly: Option<bool>,
+    hidden: Option<bool>,
+    system: Option<bool>,
+    archive: Option<bool>,
+) -> Result<usize, String> {
+    blocking(move || explorer_plus::set_file_attributes(&paths, readonly, hidden, system, archive)).await?
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn mount_disk_image(path: String) -> Result<String, String> {
+    blocking(move || explorer_plus::mount_disk_image(&path)).await?
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn eject_drive(drive: String) -> Result<(), String> {
+    blocking(move || explorer_plus::eject_drive(&drive)).await?
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn format_drive(drive: String) -> Result<(), String> {
+    blocking(move || explorer_plus::format_drive(&drive)).await?
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn disk_cleanup(drive: String) -> Result<(), String> {
+    blocking(move || explorer_plus::disk_cleanup(&drive)).await?
+}
+
+#[tauri::command]
+async fn create_empty_zip(dir: String, name: Option<String>) -> Result<String, String> {
+    blocking(move || explorer_plus::create_empty_zip(&dir, name.as_deref())).await?
+}
+
+#[tauri::command]
+async fn create_empty_bmp(dir: String, name: Option<String>) -> Result<String, String> {
+    blocking(move || explorer_plus::create_empty_bmp(&dir, name.as_deref())).await?
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn create_shortcut_custom(
+    target: String,
+    link_path: String,
+    args: Option<String>,
+    working_dir: Option<String>,
+    description: Option<String>,
+) -> Result<String, String> {
+    blocking(move || {
+        explorer_plus::create_shortcut_custom(
+            &target,
+            &link_path,
+            args.as_deref(),
+            working_dir.as_deref(),
+            description.as_deref(),
+        )
+    })
+    .await?
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn paste_shortcut(window: WebviewWindow, dir: String) -> Result<Vec<String>, String> {
+    let (paths, _) = on_main(&window, |hwnd| win::clipboard_get(hwnd))
+        .await?
+        .map_err(|e| e.message())?;
+    if paths.is_empty() {
+        return Err("Aucun fichier dans le presse-papiers".into());
+    }
+    blocking(move || {
+        let parent = Path::new(&dir);
+        let mut created = Vec::new();
+        for target in paths {
+            let p = Path::new(&target);
+            let stem = p.file_stem().or_else(|| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Raccourci".into());
+            let link = unique_path(parent, &format!("{stem} - Raccourci.lnk"), false);
+            let saved = explorer_plus::create_shortcut_custom(
+                &target,
+                &link.to_string_lossy(),
+                None,
+                None,
+                None,
+            )?;
+            created.push(saved);
+        }
+        Ok(created)
+    })
+    .await?
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn list_recent_files(limit: Option<usize>) -> Result<Vec<explorer_plus::RecentItem>, String> {
+    Ok(blocking(move || explorer_plus::list_recent_files(limit.unwrap_or(24))).await?)
+}
+
+#[tauri::command]
+async fn list_subfolders(path: String, show_hidden: Option<bool>) -> Result<Vec<explorer_plus::SubfolderItem>, String> {
+    blocking(move || explorer_plus::list_subfolders(&path, show_hidden.unwrap_or(false))).await?
+}
+
+#[tauri::command]
+async fn search_content(root: String, query: String, max_results: Option<usize>) -> Result<Vec<explorer_plus::ContentHit>, String> {
+    blocking(move || explorer_plus::search_content(&root, &query, max_results.unwrap_or(100))).await?
+}
+
 fn hex_val(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -3217,7 +3409,27 @@ pub fn run() {
             native_preview_move,
             native_preview_visible,
             native_preview_alive,
-            native_preview_close
+            native_preview_close,
+            read_image_for_edit,
+            save_edited_image,
+            quick_transform_image,
+            run_as_admin,
+            print_file,
+            open_terminal_kind,
+            delete_permanent,
+            get_file_attributes,
+            set_file_attributes,
+            mount_disk_image,
+            eject_drive,
+            format_drive,
+            disk_cleanup,
+            create_empty_zip,
+            create_empty_bmp,
+            create_shortcut_custom,
+            paste_shortcut,
+            list_recent_files,
+            list_subfolders,
+            search_content
         ]))
         .build(context)
         .expect("erreur au lancement de Kane Explorer")
