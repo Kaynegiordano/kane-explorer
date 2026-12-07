@@ -1308,3 +1308,17 @@ body.ep-checkboxes .tile.sel::before {
   padding-left: 9px !important;
   padding-right: 9px !important;
 }
+
+.pe-inline-text {
+  position: absolute;
+  z-index: 20;
+  background: rgba(16, 18, 22, 0.85);
+  border: 1.5px solid var(--accent, #5b8cff);
+  border-radius: 5px;
+  padding: 4px 8px;
+  font-size: 14px;
+  font-weight: 600;
+  min-width: 170px;
+  outline: none;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.55);
+}

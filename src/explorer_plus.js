@@ -22,12 +22,18 @@ function epNewMenu(dir) {
   const createAndRename = async (fn, label) => {
     try {
       const created = await fn();
+      if (created) {
+        tab.filter = '';
+        if (els?.search) els.search.value = '';
+        tab.selected = new Set([created]);
+      }
       if (typeof refresh === 'function') await refresh(true);
-      if (created && typeof selectPath === 'function') {
-        selectPath(created);
-        if (typeof startRename === 'function') {
-          const item = tab?.items?.find((x) => x.path.toLowerCase() === created.toLowerCase());
-          if (item) setTimeout(() => startRename(item), 60);
+      if (created && tab?.items) {
+        const idx = tab.items.findIndex((x) => x.path.toLowerCase() === created.toLowerCase());
+        if (idx >= 0) {
+          tab.focus = tab.anchor = idx;
+          if (typeof paintSelection === 'function') paintSelection();
+          if (typeof startRename === 'function') setTimeout(() => startRename(idx), 40);
         }
       }
       if (created && typeof pushUndo === 'function' && typeof undoCreate === 'function') {
@@ -216,47 +222,67 @@ function epPermanentDelete(entries) {
 
 function epInvertSelection() {
   if (!tab || !tab.items) return;
-  const cur = new Set(tab.sel);
-  tab.sel.clear();
+  const cur = new Set(tab.selected);
+  tab.selected.clear();
   for (const e of tab.items) {
-    if (!cur.has(e.path)) tab.sel.add(e.path);
+    if (!cur.has(e.path)) tab.selected.add(e.path);
   }
-  if (typeof syncSelectionUI === 'function') syncSelectionUI();
+  if (typeof paintSelection === 'function') paintSelection();
   else if (typeof render === 'function') render();
 }
 
 function epSelectNone() {
   if (!tab) return;
-  tab.sel.clear();
-  if (typeof syncSelectionUI === 'function') syncSelectionUI();
-  else if (typeof render === 'function') render();
+  if (typeof clearSelection === 'function') clearSelection();
+  else { tab.selected.clear(); if (typeof render === 'function') render(); }
 }
 
 function epSelectByPattern() {
   if (!tab || !tab.items) return;
-  const pat = prompt('Sélectionner par motif (ex: *.png, IMG_*, *2026*) :', '*');
-  if (!pat) return;
-  const rx = new RegExp('^' + pat.trim().replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$', 'i');
-  tab.sel.clear();
-  let count = 0;
-  for (const e of tab.items) {
-    if (rx.test(e.name)) { tab.sel.add(e.path); count++; }
-  }
-  if (typeof syncSelectionUI === 'function') syncSelectionUI();
-  else if (typeof render === 'function') render();
-  toast(`${count} élément(s) sélectionné(s)`);
+  openModal(`
+    <h3>Sélectionner par motif</h3>
+    <div class="ep-form">
+      <label>Motif de nom de fichier (utilisez * et ?)
+        <input id="ep-pat-in" value="*" placeholder="ex : *.png, IMG_*, *2026*">
+      </label>
+    </div>
+    <div class="modal-actions">
+      <button id="ep-pat-cancel">Annuler</button>
+      <button class="primary" id="ep-pat-ok">Sélectionner</button>
+    </div>
+  `);
+  const inp = document.getElementById('ep-pat-in');
+  inp.focus();
+  inp.select();
+  const apply = () => {
+    const pat = inp.value.trim();
+    closeModal();
+    if (!pat) return;
+    const rx = new RegExp('^' + pat.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$', 'i');
+    tab.selected.clear();
+    let count = 0;
+    for (const e of tab.items) {
+      if (rx.test(e.name)) { tab.selected.add(e.path); count++; }
+    }
+    if (typeof paintSelection === 'function') paintSelection();
+    else if (typeof render === 'function') render();
+    toast(`${count} élément(s) sélectionné(s)`);
+  };
+  document.getElementById('ep-pat-cancel').onclick = closeModal;
+  document.getElementById('ep-pat-ok').onclick = apply;
+  inp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); apply(); } });
 }
 
 function epToggleCheckboxes() {
   prefs.itemCheckboxes = !prefs.itemCheckboxes;
-  store.set('prefs', prefs);
+  store.set('itemCheckboxes', prefs.itemCheckboxes);
   document.body.classList.toggle('ep-checkboxes', !!prefs.itemCheckboxes);
   toast(prefs.itemCheckboxes ? 'Cases à cocher activées' : 'Cases à cocher désactivées');
 }
 
 function epToggleExtensions() {
   prefs.showExt = !prefs.showExt;
-  store.set('prefs', prefs);
+  store.set('showExt', prefs.showExt);
   if (typeof render === 'function') render();
   toast(prefs.showExt ? 'Extensions de fichiers affichées' : 'Extensions de fichiers masquées');
 }
@@ -277,14 +303,16 @@ function epSetViewMode(modeId) {
   const m = EP_VIEW_MODES.find((x) => x.id === modeId) || EP_VIEW_MODES[0];
   prefs.epLayout = m.layout || '';
   prefs.view = m.view;
-  if (m.size) prefs.iconSize = m.size;
-  store.set('prefs', prefs);
+  store.set('epLayout', prefs.epLayout);
+  if (m.size) { prefs.iconSize = m.size; store.set('iconSize', m.size); }
   epApplyLayoutClass();
   if (typeof setView === 'function') setView(m.view);
   else if (typeof render === 'function') render();
 }
 
 function epApplyLayoutClass() {
+  if (prefs.epLayout === undefined) prefs.epLayout = store.get('epLayout', '');
+  if (prefs.itemCheckboxes === undefined) prefs.itemCheckboxes = store.get('itemCheckboxes', false);
   document.body.classList.remove('ep-view-compact', 'ep-view-tiles', 'ep-view-content');
   if (prefs.epLayout) document.body.classList.add(prefs.epLayout);
   document.body.classList.toggle('ep-checkboxes', !!prefs.itemCheckboxes);
@@ -310,13 +338,14 @@ function epSendToMenu(sel) {
     {
       label: 'Dossier compressé (.zip)',
       run: () => {
-        if (typeof archiveCreate === 'function') archiveCreate(sel.map((e) => e.path));
-        else toast('Utilisez Archiver / Compresser', 'info');
+        if (typeof compressSelection === 'function') compressSelection(sel, 'zip');
+        else toast('Compression indisponible', 'error');
       },
     },
   ];
   // Ajouter Documents et lecteurs amovibles détectés
-  const docs = (typeof cachedPlaces !== 'undefined' ? cachedPlaces : []).find((p) => /documents/i.test(p.name));
+  const placesArr = typeof quickPlaces === 'function' ? quickPlaces() : [];
+  const docs = placesArr.find((p) => /documents/i.test(p.name));
   if (docs) {
     items.push({
       label: 'Mes documents (copier)',
@@ -717,22 +746,46 @@ async function epAppendRecentToHome() {
     const b = document.getElementById(id);
     if (!b) return;
     b.addEventListener('contextmenu', (ev) => {
-      if (!tab || !tab.hist) return;
+      if (!tab || !tab.history) return;
       ev.preventDefault();
-      const list = forward ? tab.hist.slice(tab.hi + 1) : tab.hist.slice(0, tab.hi).reverse();
+      const list = forward ? tab.history.slice(tab.hIndex + 1) : tab.history.slice(0, tab.hIndex).reverse();
       if (!list.length) return;
       const r = b.getBoundingClientRect();
       showMenu(r.left, r.bottom + 4, list.slice(0, 20).map((p, idx) => ({
         label: p === HOME ? 'Accueil' : p,
         run: () => {
-          tab.hi = forward ? tab.hi + 1 + idx : tab.hi - 1 - idx;
-          navigate(p, true);
+          tab.hIndex = forward ? tab.hIndex + 1 + idx : tab.hIndex - 1 - idx;
+          navigate(p, { push: false });
         },
       })));
     });
   };
   bindHistMenu('btn-back', false);
   bindHistMenu('btn-forward', true);
+
+  // Clic sur la case à cocher d'un élément (mode « Cases à cocher des éléments »)
+  document.addEventListener('mousedown', (ev) => {
+    if (!prefs.itemCheckboxes || ev.button !== 0 || ev.ctrlKey || ev.shiftKey) return;
+    const itemNode = ev.target.closest('#content .row[data-i], #content .tile[data-i]');
+    if (!itemNode || !tab?.items) return;
+    const r = itemNode.getBoundingClientRect();
+    if (ev.clientX - r.left > 28) return;
+    const entry = tab.items[+itemNode.dataset.i];
+    if (!entry) return;
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    if (tab.selected.has(entry.path)) tab.selected.delete(entry.path);
+    else tab.selected.add(entry.path);
+    if (typeof paintSelection === 'function') paintSelection();
+  }, true);
+
+  // Synchroniser l'état désactivé de la flèche Nouveau ▾ avec #act-newfolder
+  const newCaret = document.getElementById('ep-new-caret');
+  if (btnNew && newCaret) {
+    const syncCaret = () => { newCaret.disabled = !!btnNew.disabled; };
+    new MutationObserver(syncCaret).observe(btnNew, { attributes: true, attributeFilter: ['disabled'] });
+    syncCaret();
+  }
 
   // Enrichir le menu contextuel d'élément
   if (typeof featureItemMenu === 'function') {
@@ -839,7 +892,7 @@ async function epAppendRecentToHome() {
         label: 'Sélection',
         kbd: '›',
         run: () => showMenu(menuPos.x + 6, menuPos.y + 6, [
-          { label: 'Tout sélectionner', kbd: 'Ctrl+A', run: () => { tab?.items?.forEach((e) => tab.sel.add(e.path)); if (typeof render === 'function') render(); } },
+          { label: 'Tout sélectionner', kbd: 'Ctrl+A', run: () => { tab?.items?.forEach((e) => tab.selected.add(e.path)); if (typeof paintSelection === 'function') paintSelection(); } },
           { label: 'Ne rien sélectionner', run: epSelectNone },
           { label: 'Inverser la sélection', run: epInvertSelection },
           { label: 'Sélectionner par motif…', run: epSelectByPattern },

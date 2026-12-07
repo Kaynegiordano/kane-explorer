@@ -664,15 +664,38 @@ async function openPhotoEditor(entry, onSaved) {
       return;
     }
     if (drawTool === 'text') {
-      const txt = prompt('Texte à ajouter sur l’image :');
-      if (txt && txt.trim()) {
-        pushHistory();
-        state.strokes.push({
-          tool: 'text', text: txt.trim(), x1: nx, y1: ny,
-          color: drawColor, size: drawSize, opacity: drawOpacity / 100,
-        });
-        scheduleRender();
-      }
+      const prevIn = canvasWrap.querySelector('.pe-inline-text');
+      if (prevIn) prevIn.remove();
+      const inp = document.createElement('input');
+      inp.type = 'text';
+      inp.className = 'pe-inline-text';
+      inp.placeholder = 'Tapez votre texte (Entrée)';
+      inp.style.left = `${nx * 100}%`;
+      inp.style.top = `${ny * 100}%`;
+      inp.style.color = drawColor;
+      canvasWrap.append(inp);
+      inp.focus();
+      let committed = false;
+      const commit = (ok) => {
+        if (committed) return;
+        committed = true;
+        const txt = inp.value.trim();
+        inp.remove();
+        if (ok && txt) {
+          pushHistory();
+          state.strokes.push({
+            tool: 'text', text: txt, x1: nx, y1: ny,
+            color: drawColor, size: drawSize, opacity: drawOpacity / 100,
+          });
+          scheduleRender();
+        }
+      };
+      inp.addEventListener('keydown', (ke) => {
+        ke.stopPropagation();
+        if (ke.key === 'Enter') { ke.preventDefault(); commit(true); }
+        else if (ke.key === 'Escape') { ke.preventDefault(); commit(false); }
+      });
+      inp.addEventListener('blur', () => commit(true));
       return;
     }
     pushHistory();
@@ -1163,6 +1186,15 @@ const PE_VW_ICONS = {
     baseShowItem();
     updatePhotoViewerButtons();
   };
+
+  if (typeof zoomApply === 'function') {
+    const baseZoomApply = zoomApply;
+    zoomApply = function () {
+      baseZoomApply();
+      const r = viewerEl.querySelector('.vw-zrange');
+      if (r && vw?.z) r.value = String(Math.max(100, Math.min(800, Math.round(vw.z.s * 100))));
+    };
+  }
 
   function updatePhotoViewerButtons() {
     if (!vw || vw.mode !== 'single') return;
