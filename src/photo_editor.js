@@ -439,6 +439,14 @@ async function openPhotoEditor(entry, onSaved) {
     updateHeader();
   };
 
+  const PE_RAIL_ICONS = {
+    crop: '<svg viewBox="0 0 24 24"><path d="M6 2v14a2 2 0 0 0 2 2h14M18 22V8a2 2 0 0 0-2-2H2"/></svg>',
+    adjust: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>',
+    filters: '<svg viewBox="0 0 24 24"><circle cx="9" cy="10" r="5"/><circle cx="15" cy="10" r="5"/><circle cx="12" cy="15" r="5"/></svg>',
+    draw: '<svg viewBox="0 0 24 24"><path d="M12 19l7-7 3 3-7 7-3-3z"/><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/></svg>',
+    resize: '<svg viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>',
+  };
+
   const overlay = document.createElement('div');
   overlay.className = 'pe-overlay';
   overlay.innerHTML = `
@@ -447,24 +455,29 @@ async function openPhotoEditor(entry, onSaved) {
         <strong class="pe-name">${esc(entry.name)}</strong>
         <span class="pe-dims" id="pe-dims">${img.naturalWidth} × ${img.naturalHeight}</span>
       </div>
-      <div class="pe-tabs" role="tablist">
-        <button class="pe-tab active" data-tab="crop">Recadrer</button>
-        <button class="pe-tab" data-tab="adjust">Réglages</button>
-        <button class="pe-tab" data-tab="filters">Filtres</button>
-        <button class="pe-tab" data-tab="draw">Dessiner</button>
-        <button class="pe-tab" data-tab="resize">Redimensionner</button>
+      <div class="pe-top-mid">
+        <button id="pe-undo" class="pe-ico-btn" title="Annuler (Ctrl+Z)" disabled>↶</button>
+        <button id="pe-redo" class="pe-ico-btn" title="Rétablir (Ctrl+Y)" disabled>↷</button>
+        <span class="pe-vsep"></span>
+        <button id="pe-compare" title="Cliquer pour activer le curseur Avant / Après, ou maintenir pour voir l’original">Avant / Après</button>
+        <button id="pe-reset" title="Réinitialiser toutes les retouches">Réinitialiser</button>
       </div>
       <div class="pe-actions">
-        <button id="pe-undo" title="Annuler (Ctrl+Z)" disabled>↶</button>
-        <button id="pe-redo" title="Rétablir (Ctrl+Y)" disabled>↷</button>
-        <button id="pe-compare" title="Maintenir ou cliquer pour comparer Avant / Après">Avant / Après</button>
-        <button id="pe-reset" title="Réinitialiser toutes les retouches">Réinitialiser</button>
-        <button id="pe-save-copy" class="pe-btn-sec">Enregistrer une copie</button>
-        <button id="pe-save" class="pe-btn-pri">Enregistrer</button>
-        <button id="pe-close" title="Fermer (Échap)">✕</button>
+        <div class="pe-save-split">
+          <button id="pe-save" class="pe-btn-pri" title="Enregistrer (Ctrl+S)">Enregistrer</button>
+          <button id="pe-save-menu" class="pe-btn-pri pe-btn-caret" title="Autres options d’enregistrement">▾</button>
+        </div>
+        <button id="pe-close" class="pe-ico-btn" title="Fermer (Échap)">✕</button>
       </div>
     </div>
     <div class="pe-body">
+      <nav class="pe-rail" role="tablist" aria-label="Outils de retouche">
+        <button class="pe-tab active" data-tab="crop" title="Recadrer, pivoter et redresser">${PE_RAIL_ICONS.crop}<span>Recadrer</span></button>
+        <button class="pe-tab" data-tab="adjust" title="Lumière, couleurs et détails">${PE_RAIL_ICONS.adjust}<span>Réglages</span></button>
+        <button class="pe-tab" data-tab="filters" title="Filtres photo">${PE_RAIL_ICONS.filters}<span>Filtres</span></button>
+        <button class="pe-tab" data-tab="draw" title="Dessiner, annoter, flouter">${PE_RAIL_ICONS.draw}<span>Dessiner</span></button>
+        <button class="pe-tab" data-tab="resize" title="Redimensionner et choisir le format">${PE_RAIL_ICONS.resize}<span>Taille</span></button>
+      </nav>
       <div class="pe-stage" id="pe-stage">
         <div class="pe-canvas-wrap" id="pe-canvas-wrap">
           <canvas id="pe-canvas"></canvas>
@@ -1000,7 +1013,7 @@ async function openPhotoEditor(entry, onSaved) {
   };
 
   async function doSave(overwrite) {
-    const saveBtn = overlay.querySelector(overwrite ? '#pe-save' : '#pe-save-copy');
+    const saveBtn = overlay.querySelector('#pe-save');
     const oldTxt = saveBtn.textContent;
     saveBtn.disabled = true;
     saveBtn.textContent = 'Enregistrement…';
@@ -1029,7 +1042,15 @@ async function openPhotoEditor(entry, onSaved) {
   }
 
   overlay.querySelector('#pe-save').onclick = () => doSave(true);
-  overlay.querySelector('#pe-save-copy').onclick = () => doSave(false);
+  overlay.querySelector('#pe-save-menu').onclick = (ev) => {
+    const r = ev.currentTarget.getBoundingClientRect();
+    showMenu(r.right - 210, r.bottom + 6, [
+      { label: 'Enregistrer (remplacer)', kbd: 'Ctrl+S', fn: () => doSave(true) },
+      { label: 'Enregistrer une copie', kbd: 'Ctrl+Maj+S', fn: () => doSave(false) },
+      'sep',
+      { label: 'Redimensionner / Changer le format…', fn: () => overlay.querySelector('.pe-tab[data-tab="resize"]')?.click() },
+    ]);
+  };
   overlay.querySelector('#pe-close').onclick = closePhotoEditor;
 
   const onKey = (ev) => {
@@ -1056,7 +1077,16 @@ function closePhotoEditor() {
   if (peOverlay) { peOverlay.remove(); peOverlay = null; }
 }
 
-/* ---------------- Enrichissement de la visionneuse existante ---------------- */
+/* ---------------- Enrichissement épuré de la visionneuse existante ---------------- */
+
+const PE_VW_ICONS = {
+  edit: '<svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>',
+  rot: '<svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>',
+  copy: '<svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+  trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>',
+  info: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5v.01"/></svg>',
+  more: '<svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/></svg>',
+};
 
 (function enhanceViewer() {
   if (typeof openViewer !== 'function' || typeof showViewerItem !== 'function') return;
@@ -1065,18 +1095,49 @@ function closePhotoEditor() {
   openViewer = function (list, i) {
     baseOpenViewer(list, i);
     const top = viewerEl.querySelector('.vw-top');
-    const upscaleBtn = top?.querySelector('[data-v="upscale"]');
-    if (top && upscaleBtn && !top.querySelector('[data-v="edit"]')) {
-      const html = `
-        <button data-v="edit" class="accent" title="Modifier / Retoucher la photo (E)">Modifier</button>
-        <button data-v="rot90" title="Pivoter de 90° à droite et enregistrer (R)">⟳</button>
-        <button data-v="fliph" title="Miroir horizontal">⇄</button>
-        <button data-v="fav" title="Ajouter / retirer des favoris (L)">♡</button>
-        <button data-v="wallpaper" title="Définir comme fond d’écran">Fond d’écran</button>
-        <button data-v="print" title="Imprimer l’image (Ctrl+P)">Imprimer</button>
-      `;
-      upscaleBtn.insertAdjacentHTML('beforebegin', html);
+    if (top && !top.dataset.peClean) {
+      top.dataset.peClean = '1';
+      top.classList.add('vw-top-clean');
+
+      // Masquer les boutons secondaires redondants (les raccourcis clavier et le menu « Plus » y donnent toujours accès)
+      for (const k of ['upscale', 'beforeafter', 'open', 'openwith', 'keep', 'tag', 'rate', 'bg', 'show']) {
+        const el = top.querySelector(`[data-v="${k}"]`);
+        if (el) el.classList.add('vw-hidden-slot');
+      }
+
+      // Transformer Copier, Corbeille et Infos en icônes sobres
+      const copyBtn = top.querySelector('[data-v="copy"]');
+      if (copyBtn) { copyBtn.classList.add('ico'); copyBtn.innerHTML = PE_VW_ICONS.copy; }
+      const trashBtn = top.querySelector('[data-v="trash"]');
+      if (trashBtn) { trashBtn.classList.add('ico'); trashBtn.innerHTML = PE_VW_ICONS.trash; }
+      const infoBtn = top.querySelector('[data-v="info"]');
+      if (infoBtn) { infoBtn.classList.add('ico'); infoBtn.innerHTML = PE_VW_ICONS.info; }
+
+      // Insérer le groupe d'actions principal épuré avant Copier
+      const anchor = copyBtn || top.querySelector('.grow')?.nextElementSibling;
+      if (anchor) {
+        anchor.insertAdjacentHTML('beforebegin', `
+          <button data-v="edit" class="vw-primary" title="Modifier / Retoucher la photo (E)">${PE_VW_ICONS.edit}<span>Modifier</span></button>
+          <button data-v="rot90" class="ico" title="Pivoter de 90° à droite (R)">${PE_VW_ICONS.rot}</button>
+          <button data-v="fav" class="ico" title="Favori (L)">♡</button>
+          <span class="vw-sep"></span>
+        `);
+      }
+
+      // Insérer Trier ▾ et ⋯ Plus juste après Corbeille
+      if (trashBtn) {
+        trashBtn.insertAdjacentHTML('afterend', `
+          <button data-v="triage-menu" title="Garder, Étiquette ou Note">Trier ▾</button>
+          <button data-v="more-menu" class="ico" title="Plus d’actions (Agrandir IA, Fond d’écran, Imprimer, Diaporama…)">${PE_VW_ICONS.more}</button>
+          <span class="vw-sep"></span>
+        `);
+      }
+
+      // Placer Infos juste avant Miniatures (groupe de droite)
+      const stripBtn = top.querySelector('[data-v="strip"]');
+      if (infoBtn && stripBtn) stripBtn.insertAdjacentElement('beforebegin', infoBtn);
     }
+
     const zbar = viewerEl.querySelector('.vw-zoom');
     if (zbar && !zbar.querySelector('.vw-zrange')) {
       const zout = zbar.querySelector('[data-v="zout"]');
@@ -1108,7 +1169,7 @@ function closePhotoEditor() {
     const e = vw.list[vw.i];
     if (!e) return;
     const isImg = PE_EDITABLE_EXT.has((e.ext || '').toLowerCase());
-    for (const key of ['edit', 'rot90', 'fliph', 'wallpaper', 'print']) {
+    for (const key of ['edit', 'rot90']) {
       const btn = viewerEl.querySelector(`[data-v="${key}"]`);
       if (btn) btn.hidden = !isImg;
     }
@@ -1145,17 +1206,17 @@ function closePhotoEditor() {
     if (!b || !vw || vw.mode !== 'single') return;
     const e = vw.list[vw.i];
     if (!e) return;
+    const isImg = PE_EDITABLE_EXT.has((e.ext || '').toLowerCase());
     switch (b.dataset.v) {
       case 'edit':
         ev.stopImmediatePropagation();
         openPhotoEditor(e, reloadViewerImage);
         break;
       case 'rot90':
-      case 'fliph':
         ev.stopImmediatePropagation();
         try {
-          const out = await invoke('quick_transform_image', { path: e.path, op: b.dataset.v, overwrite: true });
-          toast(b.dataset.v === 'rot90' ? 'Pivotée de 90°' : 'Miroir appliqué');
+          const out = await invoke('quick_transform_image', { path: e.path, op: 'rot90', overwrite: true });
+          toast('Pivotée de 90°');
           await reloadViewerImage(out, true);
         } catch (err) { toast(cleanError(err), 'error'); }
         break;
@@ -1164,16 +1225,66 @@ function closePhotoEditor() {
         peToggleFav(e.path);
         updatePhotoViewerButtons();
         break;
-      case 'wallpaper':
+      case 'triage-menu': {
         ev.stopImmediatePropagation();
-        try { await invoke('set_wallpaper', { path: e.path }); toast('Fond d’écran appliqué'); }
-        catch (err) { toast(cleanError(err), 'error'); }
+        const r = b.getBoundingClientRect();
+        showMenu(r.left, r.bottom + 6, [
+          { label: 'Garder (étiquette verte)', kbd: 'G', fn: () => viewerTag('vert', true) },
+          { label: 'Étiquette de couleur…', kbd: '1–6', fn: () => tagMenu([e.path]) },
+          { label: 'Note ★…', kbd: 'Alt+1–5', fn: () => ratingMenu([e.path]) },
+          'sep',
+          { label: peIsFav(e.path) ? 'Retirer des favoris' : 'Ajouter aux favoris', kbd: 'L', fn: () => { peToggleFav(e.path); updatePhotoViewerButtons(); } },
+        ]);
         break;
-      case 'print':
+      }
+      case 'more-menu': {
         ev.stopImmediatePropagation();
-        try { await invoke('print_file', { path: e.path }); }
-        catch (err) { toast(cleanError(err), 'error'); }
+        const r = b.getBoundingClientRect();
+        const items = [];
+        if (isImg) {
+          if (typeof UPSCALE_EXT !== 'undefined' && UPSCALE_EXT.has(e.ext)) {
+            items.push({ label: 'Agrandir par IA…', kbd: 'U', fn: () => openUpscale([e], viewerInsert) });
+          }
+          const orig = typeof findOriginal === 'function' ? findOriginal(e, [...vw.list, ...(tab?.items || [])]) : null;
+          if (orig) {
+            items.push({ label: 'Comparer avec l’original (Avant / Après)', kbd: 'A', fn: () => openSlider(orig, e, { list: vw.list, i: vw.i }) });
+          }
+          items.push(
+            {
+              label: 'Miroir horizontal',
+              fn: async () => {
+                try {
+                  const out = await invoke('quick_transform_image', { path: e.path, op: 'fliph', overwrite: true });
+                  toast('Miroir appliqué');
+                  await reloadViewerImage(out, true);
+                } catch (err) { toast(cleanError(err), 'error'); }
+              },
+            },
+            'sep',
+            {
+              label: 'Définir comme fond d’écran',
+              fn: () => invoke('set_wallpaper', { path: e.path }).then(() => toast('Fond d’écran appliqué')).catch((err) => toast(cleanError(err), 'error')),
+            },
+            {
+              label: 'Imprimer…',
+              kbd: 'Ctrl+P',
+              fn: () => invoke('print_file', { path: e.path }).catch((err) => toast(cleanError(err), 'error')),
+            }
+          );
+        } else {
+          items.push({ label: 'Capturer l’image de la vidéo (PNG)', kbd: 'S', fn: () => viewerCaptureFrame() });
+        }
+        items.push(
+          'sep',
+          { label: 'Ouvrir (application par défaut)', kbd: 'Entrée', fn: () => invoke('open_path', { path: e.path }).catch((err) => toast(cleanError(err), 'error')) },
+          { label: 'Ouvrir avec…', kbd: 'O', fn: () => openWith(e.path) },
+          'sep',
+          { label: 'Changer le fond (sombre / damier / clair)', kbd: 'B', fn: () => cycleViewerBg() },
+          { label: vw.show ? 'Arrêter le diaporama' : 'Lancer le diaporama', kbd: 'P', fn: () => toggleSlideshow() }
+        );
+        showMenu(r.right - 260, r.bottom + 6, items);
         break;
+      }
     }
   }, true);
 

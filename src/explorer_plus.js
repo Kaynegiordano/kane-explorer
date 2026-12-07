@@ -656,15 +656,47 @@ async function epAppendRecentToHome() {
     }
   }, true);
 
-  // Clic droit sur le bouton « Nouveau » de la barre d'action -> menu Nouveau structuré
+  // Flèche « ▾ » intuitive à côté du bouton « Nouveau » -> menu Nouveau structuré (clic gauche)
   const btnNew = document.getElementById('act-newfolder');
-  if (btnNew) {
-    btnNew.title = 'Nouveau dossier (Ctrl+Maj+N) · Clic droit : menu Nouveau';
-    btnNew.addEventListener('contextmenu', (ev) => {
+  if (btnNew && !document.getElementById('ep-new-caret')) {
+    btnNew.title = 'Nouveau dossier (Ctrl+Maj+N)';
+    const caret = document.createElement('button');
+    caret.id = 'ep-new-caret';
+    caret.className = 'act ep-tb-caret';
+    caret.title = 'Nouveau (dossier, texte, ZIP, raccourci, image…)';
+    caret.textContent = '▾';
+    btnNew.insertAdjacentElement('afterend', caret);
+    const openNewDrop = (ev) => {
       if (!tab || tab.path === HOME || tab.virtual) return;
       ev.preventDefault();
       const r = btnNew.getBoundingClientRect();
       showMenu(r.left, r.bottom + 4, epNewMenu(tab.path));
+    };
+    caret.addEventListener('click', openNewDrop);
+    btnNew.addEventListener('contextmenu', openNewDrop);
+  }
+
+  // Bouton « Affichage ▾ » intuitif à côté du sélecteur Liste/Grille
+  const seg = document.querySelector('.actionbar .segmented');
+  if (seg && !document.getElementById('ep-view-menu')) {
+    const vbtn = document.createElement('button');
+    vbtn.id = 'ep-view-menu';
+    vbtn.className = 'act ep-tb-view';
+    vbtn.title = 'Modes d’affichage, extensions et cases à cocher';
+    vbtn.textContent = 'Affichage ▾';
+    seg.insertAdjacentElement('beforebegin', vbtn);
+    vbtn.addEventListener('click', () => {
+      const r = vbtn.getBoundingClientRect();
+      showMenu(r.right - 220, r.bottom + 4, [
+        ...EP_VIEW_MODES.map((m) => ({
+          label: `${(prefs.epLayout === m.layout && prefs.view === m.view) ? '✓ ' : ''}${m.label}`,
+          fn: () => epSetViewMode(m.id),
+        })),
+        'sep',
+        { label: `${prefs.showExt ? '✓ ' : ''}Extensions de fichiers`, fn: epToggleExtensions },
+        { label: `${prefs.itemCheckboxes ? '✓ ' : ''}Cases à cocher des éléments`, fn: epToggleCheckboxes },
+        { label: `${prefs.showHidden ? '✓ ' : ''}Éléments masqués`, kbd: 'Ctrl+H', fn: () => document.getElementById('act-hidden')?.click() },
+      ]);
     });
   }
 
