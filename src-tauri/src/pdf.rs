@@ -149,6 +149,187 @@ fn build_pdf(pages: &[(u32, u32, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
+/* ---------------- Éditeur PDF natif (info, rendu à la demande, fusion, extraction, sauvegarde) ---------------- */
+
+#[derive(serde::Serialize)]
+pub struct PdfPageDim {
+    pub index: u32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(serde::Serialize)]
+pub struct PdfInfo {
+    pub page_count: u32,
+    pub pages: Vec<PdfPageDim>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct PdfSaveSpec {
+    /// "source" (page d'un PDF existant), "image" (canvas annoté ou image base64), "blank" (page blanche A4)
+    pub kind: String,
+    pub path: Option<String>,
+    pub page_index: Option<u32>,
+    pub rot90: Option<u16>,
+    pub data_b64: Option<String>,
+}
+
+fn open_pdf_doc(src: &Path) -> Result<windows::Data::Pdf::PdfDocument, String> {
+    use windows::{core::HSTRING, Data::Pdf::PdfDocument, Storage::StorageFile};
+    let e = |x: windows::core::Error| x.message();
+    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(src.to_string_lossy().as_ref()))
+        .and_then(|a| a.join())
+        .map_err(|x| format!("Fichier PDF illisible ({})", e(x)))?;
+    PdfDocument::LoadFromFileAsync(&file)
+        .and_then(|a| a.join())
+        .map_err(|_| "PDF protégé par un mot de passe ou illisible".to_string())
+}
+
+fn render_one_page_png(doc: &windows::Data::Pdf::PdfDocument, page_index: u32, max_dim: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    use windows::{
+        Data::Pdf::PdfPageRenderOptions,
+        Storage::Streams::{DataReader, InMemoryRandomAccessStream},
+        UI::Color,
+    };
+    let e = |x: windows::core::Error| x.message();
+    let page = doc.GetPage(page_index).map_err(e)?;
+    let size = page.Size().map_err(e)?;
+    let max_side = size.Width.max(size.Height).max(1.0);
+    let k = (max_dim as f32 / max_side).min(4.0).max(0.1);
+    let w = (size.Width * k).round().max(1.0) as u32;
+    let h = (size.Height * k).round().max(1.0) as u32;
+    let opts = PdfPageRenderOptions::new().map_err(e)?;
+    opts.SetDestinationWidth(w).map_err(e)?;
+    opts.SetDestinationHeight(h).map_err(e)?;
+    opts.SetBackgroundColor(Color { A: 255, R: 255, G: 255, B: 255 }).map_err(e)?;
+    let stream = InMemoryRandomAccessStream::new().map_err(e)?;
+    page.RenderWithOptionsToStreamAsync(&stream, &opts).and_then(|a| a.join()).map_err(e)?;
+    let len = stream.Size().map_err(e)? as u32;
+    let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0).map_err(e)?).map_err(e)?;
+    reader.LoadAsync(len).and_then(|a| a.join()).map_err(e)?;
+    let mut buf = vec![0u8; len as usize];
+    reader.ReadBytes(&mut buf).map_err(e)?;
+    Ok((w, h, buf))
+}
+
+pub fn pdf_info(src: &Path) -> Result<PdfInfo, String> {
+    let _com = crate::win::ComGuard::mta();
+    let doc = open_pdf_doc(src)?;
+    let count = doc.PageCount().map_err(|x| x.message())?.min(MAX_PAGES);
+    let mut pages = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let p = doc.GetPage(i).map_err(|x| x.message())?;
+        let s = p.Size().map_err(|x| x.message())?;
+        pages.push(PdfPageDim { index: i, width: s.Width, height: s.Height });
+    }
+    Ok(PdfInfo { page_count: count, pages })
+}
+
+pub fn pdf_render_page(src: &Path, page_index: u32, max_dim: u32) -> Result<String, String> {
+    let _com = crate::win::ComGuard::mta();
+    let doc = open_pdf_doc(src)?;
+    let (_, _, png) = render_one_page_png(&doc, page_index, max_dim.clamp(120, 3200))?;
+    Ok(format!("data:image/png;base64,{}", crate::imgtools::b64_encode(&png)))
+}
+
+fn rotate_img(img: image::DynamicImage, rot90: u16) -> image::DynamicImage {
+    match rot90 % 360 {
+        90 => img.rotate90(),
+        180 => img.rotate180(),
+        270 => img.rotate270(),
+        _ => img,
+    }
+}
+
+pub fn pdf_save_pages(
+    base_path: &Path,
+    specs: &[PdfSaveSpec],
+    overwrite: bool,
+    name_for: impl Fn(&Path, &str) -> PathBuf,
+) -> Result<PathBuf, String> {
+    if specs.is_empty() {
+        return Err("Le PDF doit contenir au moins une page".into());
+    }
+    let _com = crate::win::ComGuard::mta();
+    let mut doc_cache: std::collections::HashMap<String, windows::Data::Pdf::PdfDocument> = std::collections::HashMap::new();
+    let mut pages: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(specs.len());
+
+    for sp in specs {
+        match sp.kind.as_str() {
+            "source" => {
+                let p_str = sp.path.as_deref().ok_or("Chemin source manquant")?;
+                if !doc_cache.contains_key(p_str) {
+                    doc_cache.insert(p_str.to_string(), open_pdf_doc(Path::new(p_str))?);
+                }
+                let doc = &doc_cache[p_str];
+                let idx = sp.page_index.unwrap_or(0);
+                let (_, _, png) = render_one_page_png(doc, idx, 2200)?;
+                let mut img = image::load_from_memory(&png).map_err(|e| e.to_string())?;
+                if let Some(r) = sp.rot90.filter(|&r| r % 360 != 0) {
+                    img = rotate_img(img, r);
+                }
+                let jpeg = crate::fileops::encode(&img, "jpg", 92)?;
+                pages.push((img.width(), img.height(), jpeg));
+            }
+            "image" => {
+                let b64 = sp.data_b64.as_deref().ok_or("Données image manquantes")?;
+                let raw = crate::imgtools::b64_decode(b64)?;
+                let img = image::load_from_memory(&raw).map_err(|e| e.to_string())?;
+                let jpeg = crate::fileops::encode(&img, "jpg", 92)?;
+                pages.push((img.width(), img.height(), jpeg));
+            }
+            "blank" => {
+                let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(1240, 1754, image::Rgb([255, 255, 255])));
+                let jpeg = crate::fileops::encode(&img, "jpg", 90)?;
+                pages.push((1240, 1754, jpeg));
+            }
+            other => return Err(format!("Type de page inconnu : {other}")),
+        }
+    }
+
+    let bytes = build_pdf(&pages);
+    let parent = base_path.parent().unwrap_or(Path::new("."));
+    let stem = base_path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "document".into());
+    let dest = if overwrite {
+        base_path.to_path_buf()
+    } else {
+        name_for(parent, &format!("{stem}_modifie.pdf"))
+    };
+    let tmp = parent.join(format!(".kane_pdf_{}.tmp", std::process::id()));
+    fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+    if let Err(e) = fs::rename(&tmp, &dest) {
+        let res = fs::write(&dest, &bytes);
+        let _ = fs::remove_file(&tmp);
+        res.map_err(|_| format!("Enregistrement PDF impossible : {e}"))?;
+    }
+    Ok(dest)
+}
+
+pub fn pdf_merge(srcs: &[PathBuf], name_for: impl Fn(&Path, &str) -> PathBuf) -> Result<PathBuf, String> {
+    let first = srcs.first().ok_or("Aucun PDF sélectionné")?;
+    let _com = crate::win::ComGuard::mta();
+    let mut pages = Vec::new();
+    for s in srcs {
+        let doc = open_pdf_doc(s)?;
+        let count = doc.PageCount().map_err(|x| x.message())?.min(MAX_PAGES);
+        for i in 0..count {
+            let (_, _, png) = render_one_page_png(&doc, i, 2200)?;
+            let img = image::load_from_memory(&png).map_err(|e| e.to_string())?;
+            let jpeg = crate::fileops::encode(&img, "jpg", 92)?;
+            pages.push((img.width(), img.height(), jpeg));
+        }
+    }
+    if pages.is_empty() {
+        return Err("Aucune page à fusionner".into());
+    }
+    let bytes = build_pdf(&pages);
+    let parent = first.parent().unwrap_or(Path::new("."));
+    let stem = first.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "fusion".into());
+    let dest = name_for(parent, &format!("{stem}_fusionne.pdf"));
+    fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
+    Ok(dest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

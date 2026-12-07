@@ -1233,12 +1233,107 @@ const PE_VW_ICONS = {
     }
   }
 
+  function buildViewerMoreItems(e) {
+    const isImg = PE_EDITABLE_EXT.has((e.ext || '').toLowerCase());
+    const items = [];
+    if (isImg) {
+      items.push(
+        { label: 'Modifier / Retoucher la photo', kbd: 'E', run: () => openPhotoEditor(e, reloadViewerImage) },
+        {
+          label: 'Pivoter de 90° à droite',
+          kbd: 'R',
+          run: async () => {
+            try {
+              const out = await invoke('quick_transform_image', { path: e.path, op: 'rot90', overwrite: true });
+              toast('Pivotée de 90°');
+              await reloadViewerImage(out, true);
+            } catch (err) { toast(cleanError(err), 'error'); }
+          },
+        },
+        {
+          label: 'Miroir horizontal',
+          run: async () => {
+            try {
+              const out = await invoke('quick_transform_image', { path: e.path, op: 'fliph', overwrite: true });
+              toast('Miroir appliqué');
+              await reloadViewerImage(out, true);
+            } catch (err) { toast(cleanError(err), 'error'); }
+          },
+        },
+        '-'
+      );
+      if (typeof UPSCALE_EXT !== 'undefined' && UPSCALE_EXT.has(e.ext)) {
+        items.push({ label: 'Agrandir par IA…', kbd: 'U', run: () => openUpscale([e], viewerInsert) });
+      }
+      const orig = typeof findOriginal === 'function' ? findOriginal(e, [...vw.list, ...(tab?.items || [])]) : null;
+      if (orig) {
+        items.push({ label: 'Comparer avec l’original (Avant / Après)', kbd: 'A', run: () => openSlider(orig, e, { list: vw.list, i: vw.i }) });
+      }
+      items.push(
+        {
+          label: 'Définir comme fond d’écran',
+          run: () => invoke('set_wallpaper', { path: e.path }).then(() => toast('Fond d’écran appliqué')).catch((err) => toast(cleanError(err), 'error')),
+        },
+        {
+          label: 'Imprimer…',
+          kbd: 'Ctrl+P',
+          run: () => invoke('print_file', { path: e.path }).catch((err) => toast(cleanError(err), 'error')),
+        }
+      );
+    } else {
+      items.push({ label: 'Capturer l’image de la vidéo (PNG)', kbd: 'S', run: () => viewerCaptureFrame() });
+    }
+    items.push(
+      '-',
+      { label: 'Copier l’image', kbd: 'Ctrl+C', run: () => copyImage(e) },
+      { label: 'Ouvrir (application par défaut)', kbd: 'Entrée', run: () => invoke('open_path', { path: e.path }).catch((err) => toast(cleanError(err), 'error')) },
+      { label: 'Ouvrir avec…', kbd: 'O', run: () => openWith(e.path) },
+      '-',
+      { label: 'Changer le fond (sombre / damier / clair)', kbd: 'B', run: () => cycleViewerBg() },
+      { label: vw.show ? 'Arrêter le diaporama' : 'Lancer le diaporama', kbd: 'P', run: () => toggleSlideshow() }
+    );
+    return items;
+  }
+
+  // Clic gauche (sans glisser / hors double-clic) ou clic droit sur l'image -> ouvre le menu d'actions (…)
+  let imgClickTimer = 0;
+  let imgDownPos = null;
+  viewerEl.addEventListener('pointerdown', (ev) => {
+    if (vw?.mode === 'single' && ev.button === 0 && ev.target.closest('.vw-stage img')) {
+      imgDownPos = { x: ev.clientX, y: ev.clientY };
+    } else {
+      imgDownPos = null;
+    }
+  }, true);
+  viewerEl.addEventListener('click', (ev) => {
+    if (vw?.mode !== 'single' || !ev.target.closest('.vw-stage img') || peOverlay) return;
+    if (!imgDownPos || Math.hypot(ev.clientX - imgDownPos.x, ev.clientY - imgDownPos.y) > 5) return;
+    if (vw.z && vw.z.s > 1.05) return; // en mode zoom, on laisse le déplacement / double-clic libre
+    if (ev.detail >= 2) { clearTimeout(imgClickTimer); return; }
+    if (!els.menu.hidden) { hideMenu(); return; }
+    const cx = ev.clientX;
+    const cy = ev.clientY;
+    const e = vw.list[vw.i];
+    clearTimeout(imgClickTimer);
+    imgClickTimer = setTimeout(() => {
+      if (viewerEl.hidden || !vw || vw.mode !== 'single' || peOverlay) return;
+      if (e) showMenu(cx, cy, buildViewerMoreItems(e));
+    }, 210);
+  });
+  viewerEl.addEventListener('contextmenu', (ev) => {
+    if (vw?.mode !== 'single' || !ev.target.closest('.vw-stage img') || peOverlay) return;
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    clearTimeout(imgClickTimer);
+    const e = vw.list[vw.i];
+    if (e) showMenu(ev.clientX, ev.clientY, buildViewerMoreItems(e));
+  }, true);
+
   viewerEl.addEventListener('click', async (ev) => {
     const b = ev.target.closest('[data-v]');
     if (!b || !vw || vw.mode !== 'single') return;
     const e = vw.list[vw.i];
     if (!e) return;
-    const isImg = PE_EDITABLE_EXT.has((e.ext || '').toLowerCase());
     switch (b.dataset.v) {
       case 'edit':
         ev.stopImmediatePropagation();
@@ -1272,49 +1367,7 @@ const PE_VW_ICONS = {
       case 'more-menu': {
         ev.stopImmediatePropagation();
         const r = b.getBoundingClientRect();
-        const items = [];
-        if (isImg) {
-          if (typeof UPSCALE_EXT !== 'undefined' && UPSCALE_EXT.has(e.ext)) {
-            items.push({ label: 'Agrandir par IA…', kbd: 'U', run: () => openUpscale([e], viewerInsert) });
-          }
-          const orig = typeof findOriginal === 'function' ? findOriginal(e, [...vw.list, ...(tab?.items || [])]) : null;
-          if (orig) {
-            items.push({ label: 'Comparer avec l’original (Avant / Après)', kbd: 'A', run: () => openSlider(orig, e, { list: vw.list, i: vw.i }) });
-          }
-          items.push(
-            {
-              label: 'Miroir horizontal',
-              run: async () => {
-                try {
-                  const out = await invoke('quick_transform_image', { path: e.path, op: 'fliph', overwrite: true });
-                  toast('Miroir appliqué');
-                  await reloadViewerImage(out, true);
-                } catch (err) { toast(cleanError(err), 'error'); }
-              },
-            },
-            '-',
-            {
-              label: 'Définir comme fond d’écran',
-              run: () => invoke('set_wallpaper', { path: e.path }).then(() => toast('Fond d’écran appliqué')).catch((err) => toast(cleanError(err), 'error')),
-            },
-            {
-              label: 'Imprimer…',
-              kbd: 'Ctrl+P',
-              run: () => invoke('print_file', { path: e.path }).catch((err) => toast(cleanError(err), 'error')),
-            }
-          );
-        } else {
-          items.push({ label: 'Capturer l’image de la vidéo (PNG)', kbd: 'S', run: () => viewerCaptureFrame() });
-        }
-        items.push(
-          '-',
-          { label: 'Ouvrir (application par défaut)', kbd: 'Entrée', run: () => invoke('open_path', { path: e.path }).catch((err) => toast(cleanError(err), 'error')) },
-          { label: 'Ouvrir avec…', kbd: 'O', run: () => openWith(e.path) },
-          '-',
-          { label: 'Changer le fond (sombre / damier / clair)', kbd: 'B', run: () => cycleViewerBg() },
-          { label: vw.show ? 'Arrêter le diaporama' : 'Lancer le diaporama', kbd: 'P', run: () => toggleSlideshow() }
-        );
-        showMenu(r.right - 260, r.bottom + 6, items);
+        showMenu(r.right - 260, r.bottom + 6, buildViewerMoreItems(e));
         break;
       }
     }

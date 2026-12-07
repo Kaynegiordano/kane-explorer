@@ -2989,6 +2989,39 @@ async fn search_content(root: String, query: String, max_results: Option<usize>)
     blocking(move || explorer_plus::search_content(&root, &query, max_results.unwrap_or(100))).await?
 }
 
+#[cfg(windows)]
+#[tauri::command]
+async fn pdf_info(path: String) -> Result<pdf::PdfInfo, String> {
+    blocking(move || pdf::pdf_info(Path::new(&path))).await?
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn pdf_render_page(path: String, page_index: u32, max_dim: Option<u32>) -> Result<String, String> {
+    blocking(move || pdf::pdf_render_page(Path::new(&path), page_index, max_dim.unwrap_or(1600))).await?
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn pdf_save_pages(path: String, pages: Vec<pdf::PdfSaveSpec>, overwrite: Option<bool>) -> Result<String, String> {
+    blocking(move || {
+        let out = pdf::pdf_save_pages(Path::new(&path), &pages, overwrite.unwrap_or(false), |d, n| unique_path(d, n, false))?;
+        Ok(out.to_string_lossy().into_owned())
+    })
+    .await?
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn pdf_merge(paths: Vec<String>) -> Result<String, String> {
+    blocking(move || {
+        let pbs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        let out = pdf::pdf_merge(&pbs, |d, n| unique_path(d, n, false))?;
+        Ok(out.to_string_lossy().into_owned())
+    })
+    .await?
+}
+
 fn hex_val(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -3429,7 +3462,11 @@ pub fn run() {
             paste_shortcut,
             list_recent_files,
             list_subfolders,
-            search_content
+            search_content,
+            pdf_info,
+            pdf_render_page,
+            pdf_save_pages,
+            pdf_merge
         ]))
         .build(context)
         .expect("erreur au lancement de Kane Explorer")

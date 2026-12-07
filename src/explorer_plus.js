@@ -798,6 +798,9 @@ async function epAppendRecentToHome() {
         if (typeof PE_EDITABLE_EXT !== 'undefined' && PE_EDITABLE_EXT.has(ext) && typeof openPhotoEditor === 'function') {
           extra.push({ label: 'Modifier / Retoucher la photo', run: () => openPhotoEditor(one) });
         }
+        if (ext === 'pdf' && typeof openPdfEditor === 'function') {
+          extra.push({ label: 'Ouvrir dans l’Éditeur PDF', run: () => openPdfEditor(one) });
+        }
         if (EP_ADMIN_EXT.has(ext)) {
           extra.push({
             label: 'Exécuter en tant qu’administrateur',
@@ -824,6 +827,19 @@ async function epAppendRecentToHome() {
             run: () => invoke('print_file', { path: one.path }).catch((err) => toast(cleanError(err), 'error')),
           });
         }
+      }
+      if (sel.length > 1 && sel.every((x) => !x.is_dir && (x.ext || '').toLowerCase() === 'pdf')) {
+        extra.push({
+          label: `Fusionner les ${sel.length} PDF en un seul`,
+          run: async () => {
+            try {
+              toast('Fusion des PDF en cours…');
+              const out = await invoke('pdf_merge', { paths: sel.map((x) => x.path) });
+              toast(`PDF fusionné : ${out.split(/[\\/]/).pop()}`);
+              await refresh(true);
+            } catch (err) { toast(cleanError(err), 'error'); }
+          },
+        });
       }
       extra.push({
         label: 'Envoyer vers',
@@ -905,10 +921,19 @@ async function epAppendRecentToHome() {
     };
   }
 
-  // Raccourci Maj+Suppr (suppression définitive)
+  // Raccourci Maj+Suppr (suppression définitive) & Espace sur PDF -> Éditeur PDF
   document.addEventListener('keydown', (ev) => {
-    if (!ev.shiftKey || ev.ctrlKey || ev.altKey || ev.key !== 'Delete') return;
     if (ev.target.closest('input, textarea') || !modal.hidden || !viewerEl.hidden) return;
+    if (ev.key === ' ' && !ev.ctrlKey && !ev.shiftKey && !ev.altKey) {
+      const sel = typeof selectedEntries === 'function' ? selectedEntries() : [];
+      if (sel.length === 1 && !sel[0].is_dir && (sel[0].ext || '').toLowerCase() === 'pdf' && typeof openPdfEditor === 'function') {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        openPdfEditor(sel[0]);
+        return;
+      }
+    }
+    if (!ev.shiftKey || ev.ctrlKey || ev.altKey || ev.key !== 'Delete') return;
     if (!tab || tab.path === HOME || tab.virtual) return;
     const sel = typeof selectedEntries === 'function' ? selectedEntries() : [];
     if (!sel.length) return;
