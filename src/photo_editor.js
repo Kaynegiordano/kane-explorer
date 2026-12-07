@@ -1394,4 +1394,15 @@ const PE_VW_ICONS = {
       }
     }
   }, true);
+
+  // Permettre de déplacer / agrandir la fenêtre Kane Explorer depuis la barre haute de la visionneuse,
+  // de l'éditeur photo et de l'éditeur PDF (comme la barre d'onglets principale).
+  document.addEventListener('mousedown', (ev) => {
+    if (ev.button !== 0 || typeof appWin === 'undefined' || !appWin) return;
+    const bar = ev.target.closest('.vw-top, .pe-top');
+    if (!bar || ev.target.closest('button, input, select, textarea, a')) return;
+    ev.preventDefault();
+    if (ev.detail === 2) appWin.toggleMaximize();
+    else appWin.startDragging();
+  });
 })();
