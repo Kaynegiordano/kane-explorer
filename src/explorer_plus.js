@@ -619,28 +619,51 @@ async function epRunContentSearch(query) {
 async function epAppendRecentToHome() {
   if (!tab || tab.path !== HOME) return;
   const content = document.getElementById('content');
-  if (!content || content.querySelector('#ep-recent-sec')) return;
+  const homeEl = content?.querySelector('.home');
+  if (!homeEl || homeEl.querySelector('#ep-recent-sec')) return;
   try {
-    const recent = await invoke('list_recent_files', { limit: 16 });
-    if (!recent || !recent.length || !tab || tab.path !== HOME) return;
-    const sec = document.createElement('section');
+    const allRecent = await invoke('list_recent_files', { limit: 16 });
+    if (!allRecent || !allRecent.length || !tab || tab.path !== HOME) return;
+    const q = (tab.filter || '').trim().toLowerCase();
+    const recent = q
+      ? allRecent.filter((r) => r.name.toLowerCase().includes(q) || r.path.toLowerCase().includes(q))
+      : allRecent;
+    if (!recent.length) return;
+    if (homeEl.querySelector('#ep-recent-sec')) return;
+
+    const thumbExts = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'avif', 'heic', 'mp4', 'webm', 'mkv', 'mov']);
+    const iconHtml = (r) => {
+      const ext = r.is_dir ? '' : (r.name.includes('.') ? r.name.split('.').pop().toLowerCase() : '');
+      const fallback = typeof fileIcon === 'function'
+        ? fileIcon({ name: r.name, path: r.path, is_dir: r.is_dir, ext })
+        : '';
+      if (!r.is_dir && thumbExts.has(ext) && typeof thumbUrl === 'function') {
+        return `<img class="ep-recent-thumb" src="${esc(thumbUrl(r.path, 96, r.modified || 0))}" alt="" loading="lazy">`;
+      }
+      return fallback;
+    };
+
+    const sec = document.createElement('div');
     sec.id = 'ep-recent-sec';
-    sec.className = 'home-section ep-recent-sec';
+    sec.className = 'ep-recent-sec';
     sec.innerHTML = `
-      <h2 class="home-title">Fichiers récents</h2>
-      <div class="ep-recent-grid">
-        ${recent.map((r, i) => `
-          <button class="ep-recent-card" data-ri="${i}" title="${esc(r.path)}">
-            <span class="ep-recent-ico">${r.is_dir ? '📁' : '📄'}</span>
-            <span class="ep-recent-info">
-              <strong>${esc(r.name)}</strong>
-              <small>${esc(r.path.split(/[\\/]/).slice(0, -1).join('\\'))}</small>
-            </span>
-          </button>
-        `).join('')}
+      <h2>Fichiers récents</h2>
+      <div class="cards ep-recent-cards">
+        ${recent.map((r, i) => {
+          const parent = r.path.split(/[\\/]/).slice(0, -1).join('\\') || r.path;
+          return `
+            <button class="card ep-recent-card" data-ri="${i}" title="${esc(r.path)}">
+              ${iconHtml(r)}
+              <div class="info">
+                <div class="title">${esc(r.name)}</div>
+                <div class="sub">${esc(parent)}</div>
+              </div>
+            </button>
+          `;
+        }).join('')}
       </div>
     `;
-    content.append(sec);
+    homeEl.append(sec);
     sec.querySelectorAll('.ep-recent-card').forEach((b) => {
       const r = recent[+b.dataset.ri];
       b.onclick = () => {
