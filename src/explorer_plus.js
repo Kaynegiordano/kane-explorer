@@ -45,17 +45,17 @@ function epNewMenu(dir) {
   };
 
   return [
-    { label: 'Dossier', kbd: 'Ctrl+Maj+N', fn: () => doNewFolder() },
-    'sep',
-    { label: 'Document texte (.txt)', fn: () => createAndRename(() => makeTemplate('Nouveau document texte', 'txt'), 'Nouveau .txt') },
-    { label: 'Dossier compressé (.zip)', fn: () => createAndRename(() => invoke('create_empty_zip', { dir }), 'Nouveau .zip') },
-    { label: 'Raccourci (.lnk)…', fn: () => epOpenShortcutWizard(dir) },
-    { label: 'Image Bitmap (.bmp)', fn: () => createAndRename(() => invoke('create_empty_bmp', { dir }), 'Nouvelle image .bmp') },
-    'sep',
-    { label: 'Document Markdown (.md)', fn: () => createAndRename(() => makeTemplate('Nouveau document', 'md'), 'Nouveau .md') },
-    { label: 'Fichier JSON (.json)', fn: () => createAndRename(() => makeTemplate('nouveau', 'json'), 'Nouveau .json') },
-    { label: 'Page HTML (.html)', fn: () => createAndRename(() => makeTemplate('index', 'html'), 'Nouveau .html') },
-    { label: 'Autre fichier…', fn: () => (typeof newFile === 'function' ? newFile() : null) },
+    { label: 'Dossier', kbd: 'Ctrl+Maj+N', run: () => doNewFolder() },
+    '-',
+    { label: 'Document texte (.txt)', run: () => createAndRename(() => makeTemplate('Nouveau document texte', 'txt'), 'Nouveau .txt') },
+    { label: 'Dossier compressé (.zip)', run: () => createAndRename(() => invoke('create_empty_zip', { dir }), 'Nouveau .zip') },
+    { label: 'Raccourci (.lnk)…', run: () => epOpenShortcutWizard(dir) },
+    { label: 'Image Bitmap (.bmp)', run: () => createAndRename(() => invoke('create_empty_bmp', { dir }), 'Nouvelle image .bmp') },
+    '-',
+    { label: 'Document Markdown (.md)', run: () => createAndRename(() => makeTemplate('Nouveau document', 'md'), 'Nouveau .md') },
+    { label: 'Fichier JSON (.json)', run: () => createAndRename(() => makeTemplate('nouveau', 'json'), 'Nouveau .json') },
+    { label: 'Page HTML (.html)', run: () => createAndRename(() => makeTemplate('index', 'html'), 'Nouveau .html') },
+    { label: 'Autre fichier…', run: () => (typeof newFile === 'function' ? newFile() : null) },
   ];
 }
 
@@ -296,7 +296,7 @@ function epSendToMenu(sel) {
   const items = [
     {
       label: 'Bureau (créer un raccourci)',
-      fn: async () => {
+      run: async () => {
         try {
           const desk = await invoke('desktop_path');
           for (const e of sel) {
@@ -309,7 +309,7 @@ function epSendToMenu(sel) {
     },
     {
       label: 'Dossier compressé (.zip)',
-      fn: () => {
+      run: () => {
         if (typeof archiveCreate === 'function') archiveCreate(sel.map((e) => e.path));
         else toast('Utilisez Archiver / Compresser', 'info');
       },
@@ -320,18 +320,18 @@ function epSendToMenu(sel) {
   if (docs) {
     items.push({
       label: 'Mes documents (copier)',
-      fn: () => {
+      run: () => {
         if (typeof pasteWithPrompt === 'function') pasteWithPrompt(sel.map((e) => e.path), docs.path, false);
       },
     });
   }
   const removables = (window._epDrives || []).filter((d) => d.drive_type === 'removable');
   if (removables.length) {
-    items.push('sep');
+    items.push('-');
     for (const d of removables) {
       items.push({
         label: `Clé / Disque ${d.label || 'Amovible'} (${d.letter}:)`,
-        fn: () => {
+        run: () => {
           if (typeof pasteWithPrompt === 'function') pasteWithPrompt(sel.map((e) => e.path), d.path, false);
         },
       });
@@ -345,14 +345,14 @@ function epSendToMenu(sel) {
 function epTerminalMenu(dir) {
   const go = (kind) => invoke('open_terminal_kind', { path: dir, kind }).catch((err) => toast(cleanError(err), 'error'));
   return [
-    { label: 'Windows Terminal', fn: () => go('wt') },
-    { label: 'Windows Terminal (Admin)', fn: () => go('wt-admin') },
-    'sep',
-    { label: 'PowerShell', fn: () => go('powershell') },
-    { label: 'PowerShell (Admin)', fn: () => go('powershell-admin') },
-    'sep',
-    { label: 'Invite de commandes (CMD)', fn: () => go('cmd') },
-    { label: 'Invite de commandes (Admin)', fn: () => go('cmd-admin') },
+    { label: 'Windows Terminal', run: () => go('wt') },
+    { label: 'Windows Terminal (Admin)', run: () => go('wt-admin') },
+    '-',
+    { label: 'PowerShell', run: () => go('powershell') },
+    { label: 'PowerShell (Admin)', run: () => go('powershell-admin') },
+    '-',
+    { label: 'Invite de commandes (CMD)', run: () => go('cmd') },
+    { label: 'Invite de commandes (Admin)', run: () => go('cmd-admin') },
   ];
 }
 
@@ -361,14 +361,14 @@ function epTerminalMenu(dir) {
 function epDriveMenu(drive, x, y) {
   const isRemovable = drive.drive_type === 'removable' || drive.drive_type === 'cdrom';
   const items = [
-    { label: 'Ouvrir', fn: () => navigate(drive.path) },
-    { label: 'Ouvrir dans un nouvel onglet', fn: () => newTab(drive.path) },
-    'sep',
+    { label: 'Ouvrir', run: () => navigate(drive.path) },
+    { label: 'Ouvrir dans un nouvel onglet', run: () => newTab(drive.path) },
+    '-',
   ];
   if (isRemovable) {
     items.push({
       label: 'Éjecter',
-      fn: async () => {
+      run: async () => {
         try {
           await invoke('eject_drive', { drive: drive.path });
           toast(`${drive.letter}: éjecté en toute sécurité`);
@@ -380,18 +380,18 @@ function epDriveMenu(drive, x, y) {
   items.push(
     {
       label: 'Nettoyage de disque',
-      fn: () => invoke('disk_cleanup', { drive: drive.path }).catch((err) => toast(cleanError(err), 'error')),
+      run: () => invoke('disk_cleanup', { drive: drive.path }).catch((err) => toast(cleanError(err), 'error')),
     },
     ...(drive.letter.toUpperCase() !== 'C' && drive.drive_type !== 'cdrom'
       ? [{
           label: 'Formater…',
-          fn: () => invoke('format_drive', { drive: drive.path }).catch((err) => toast(cleanError(err), 'error')),
+          run: () => invoke('format_drive', { drive: drive.path }).catch((err) => toast(cleanError(err), 'error')),
         }]
       : []),
-    'sep',
+    '-',
     {
       label: 'Propriétés Windows',
-      fn: () => invoke('properties', { paths: [drive.path] }).catch((err) => toast(cleanError(err), 'error')),
+      run: () => invoke('properties', { paths: [drive.path] }).catch((err) => toast(cleanError(err), 'error')),
     }
   );
   showMenu(x, y, items);
@@ -486,7 +486,7 @@ function epEnhanceCrumbs() {
         if (!dirs.length) { toast('Aucun sous-dossier'); return; }
         showMenu(rect.left, rect.bottom + 4, dirs.slice(0, 45).map((d) => ({
           label: d.name,
-          fn: () => navigate(d.path),
+          run: () => navigate(d.path),
         })));
       } catch (err) { toast(cleanError(err), 'error'); }
     });
@@ -622,9 +622,9 @@ async function epAppendRecentToHome() {
         ev.preventDefault();
         const dir = r.path.split(/[\\/]/).slice(0, -1).join('\\');
         showMenu(ev.clientX, ev.clientY, [
-          { label: 'Ouvrir', fn: () => (r.is_dir ? navigate(r.path) : invoke('open_path', { path: r.path })) },
-          { label: 'Ouvrir l’emplacement du fichier', fn: () => navigate(dir) },
-          { label: 'Propriétés Windows', fn: () => invoke('properties', { paths: [r.path] }) },
+          { label: 'Ouvrir', run: () => (r.is_dir ? navigate(r.path) : invoke('open_path', { path: r.path })) },
+          { label: 'Ouvrir l’emplacement du fichier', run: () => navigate(dir) },
+          { label: 'Propriétés Windows', run: () => invoke('properties', { paths: [r.path] }) },
         ]);
       };
     });
@@ -690,12 +690,12 @@ async function epAppendRecentToHome() {
       showMenu(r.right - 220, r.bottom + 4, [
         ...EP_VIEW_MODES.map((m) => ({
           label: `${(prefs.epLayout === m.layout && prefs.view === m.view) ? '✓ ' : ''}${m.label}`,
-          fn: () => epSetViewMode(m.id),
+          run: () => epSetViewMode(m.id),
         })),
-        'sep',
-        { label: `${prefs.showExt ? '✓ ' : ''}Extensions de fichiers`, fn: epToggleExtensions },
-        { label: `${prefs.itemCheckboxes ? '✓ ' : ''}Cases à cocher des éléments`, fn: epToggleCheckboxes },
-        { label: `${prefs.showHidden ? '✓ ' : ''}Éléments masqués`, kbd: 'Ctrl+H', fn: () => document.getElementById('act-hidden')?.click() },
+        '-',
+        { label: `${prefs.showExt ? '✓ ' : ''}Extensions de fichiers`, run: epToggleExtensions },
+        { label: `${prefs.itemCheckboxes ? '✓ ' : ''}Cases à cocher des éléments`, run: epToggleCheckboxes },
+        { label: `${prefs.showHidden ? '✓ ' : ''}Éléments masqués`, kbd: 'Ctrl+H', run: () => document.getElementById('act-hidden')?.click() },
       ]);
     });
   }
@@ -724,7 +724,7 @@ async function epAppendRecentToHome() {
       const r = b.getBoundingClientRect();
       showMenu(r.left, r.bottom + 4, list.slice(0, 20).map((p, idx) => ({
         label: p === HOME ? 'Accueil' : p,
-        fn: () => {
+        run: () => {
           tab.hi = forward ? tab.hi + 1 + idx : tab.hi - 1 - idx;
           navigate(p, true);
         },
@@ -743,18 +743,18 @@ async function epAppendRecentToHome() {
       if (one && !one.is_dir) {
         const ext = (one.ext || '').toLowerCase();
         if (typeof PE_EDITABLE_EXT !== 'undefined' && PE_EDITABLE_EXT.has(ext) && typeof openPhotoEditor === 'function') {
-          extra.push({ label: 'Modifier / Retoucher la photo', fn: () => openPhotoEditor(one) });
+          extra.push({ label: 'Modifier / Retoucher la photo', run: () => openPhotoEditor(one) });
         }
         if (EP_ADMIN_EXT.has(ext)) {
           extra.push({
             label: 'Exécuter en tant qu’administrateur',
-            fn: () => invoke('run_as_admin', { path: one.path }).catch((err) => toast(cleanError(err), 'error')),
+            run: () => invoke('run_as_admin', { path: one.path }).catch((err) => toast(cleanError(err), 'error')),
           });
         }
         if (EP_MOUNT_EXT.has(ext)) {
           extra.push({
             label: 'Monter l’image disque',
-            fn: async () => {
+            run: async () => {
               try {
                 const drv = await invoke('mount_disk_image', { path: one.path });
                 toast(drv ? `Montée sur ${drv}` : 'Image disque montée');
@@ -768,26 +768,26 @@ async function epAppendRecentToHome() {
         if (EP_PRINT_EXT.has(ext)) {
           extra.push({
             label: 'Imprimer',
-            fn: () => invoke('print_file', { path: one.path }).catch((err) => toast(cleanError(err), 'error')),
+            run: () => invoke('print_file', { path: one.path }).catch((err) => toast(cleanError(err), 'error')),
           });
         }
       }
       extra.push({
         label: 'Envoyer vers',
         kbd: '›',
-        fn: () => showMenu(menuPos.x + 6, menuPos.y + 6, epSendToMenu(sel)),
+        run: () => showMenu(menuPos.x + 6, menuPos.y + 6, epSendToMenu(sel)),
       });
       extra.push({
         label: 'Propriétés rapides & Attributs…',
-        fn: () => epOpenQuickProps(sel),
+        run: () => epOpenQuickProps(sel),
       });
       extra.push({
         label: 'Supprimer définitivement',
         kbd: 'Maj+Suppr',
         danger: true,
-        fn: () => epPermanentDelete(sel),
+        run: () => epPermanentDelete(sel),
       });
-      return [...extra, 'sep', ...out];
+      return [...extra, '-', ...out];
     };
   }
 
@@ -803,11 +803,11 @@ async function epAppendRecentToHome() {
         extra.push({
           label: 'Nouveau',
           kbd: '›',
-          fn: () => showMenu(menuPos.x + 6, menuPos.y + 6, epNewMenu(dir)),
+          run: () => showMenu(menuPos.x + 6, menuPos.y + 6, epNewMenu(dir)),
         });
         extra.push({
           label: 'Coller le raccourci',
-          fn: async () => {
+          run: async () => {
             try {
               const res = await invoke('paste_shortcut', { dir });
               toast(`${res.length} raccourci(s) collé(s)`);
@@ -818,37 +818,37 @@ async function epAppendRecentToHome() {
         extra.push({
           label: 'Ouvrir dans le terminal',
           kbd: '›',
-          fn: () => showMenu(menuPos.x + 6, menuPos.y + 6, epTerminalMenu(dir)),
+          run: () => showMenu(menuPos.x + 6, menuPos.y + 6, epTerminalMenu(dir)),
         });
       }
       extra.push({
         label: 'Affichage Explorer',
         kbd: '›',
-        fn: () => showMenu(menuPos.x + 6, menuPos.y + 6, [
+        run: () => showMenu(menuPos.x + 6, menuPos.y + 6, [
           ...EP_VIEW_MODES.map((m) => ({
             label: `${(prefs.epLayout === m.layout && prefs.view === m.view) ? '✓ ' : ''}${m.label}`,
-            fn: () => epSetViewMode(m.id),
+            run: () => epSetViewMode(m.id),
           })),
-          'sep',
-          { label: `${prefs.showExt ? '✓ ' : ''}Extensions de fichiers`, fn: epToggleExtensions },
-          { label: `${prefs.itemCheckboxes ? '✓ ' : ''}Cases à cocher des éléments`, fn: epToggleCheckboxes },
-          { label: `${prefs.showHidden ? '✓ ' : ''}Éléments masqués`, kbd: 'Ctrl+H', fn: () => document.getElementById('act-hidden')?.click() },
+          '-',
+          { label: `${prefs.showExt ? '✓ ' : ''}Extensions de fichiers`, run: epToggleExtensions },
+          { label: `${prefs.itemCheckboxes ? '✓ ' : ''}Cases à cocher des éléments`, run: epToggleCheckboxes },
+          { label: `${prefs.showHidden ? '✓ ' : ''}Éléments masqués`, kbd: 'Ctrl+H', run: () => document.getElementById('act-hidden')?.click() },
         ]),
       });
       extra.push({
         label: 'Sélection',
         kbd: '›',
-        fn: () => showMenu(menuPos.x + 6, menuPos.y + 6, [
-          { label: 'Tout sélectionner', kbd: 'Ctrl+A', fn: () => { tab?.items?.forEach((e) => tab.sel.add(e.path)); if (typeof render === 'function') render(); } },
-          { label: 'Ne rien sélectionner', fn: epSelectNone },
-          { label: 'Inverser la sélection', fn: epInvertSelection },
-          { label: 'Sélectionner par motif…', fn: epSelectByPattern },
+        run: () => showMenu(menuPos.x + 6, menuPos.y + 6, [
+          { label: 'Tout sélectionner', kbd: 'Ctrl+A', run: () => { tab?.items?.forEach((e) => tab.sel.add(e.path)); if (typeof render === 'function') render(); } },
+          { label: 'Ne rien sélectionner', run: epSelectNone },
+          { label: 'Inverser la sélection', run: epInvertSelection },
+          { label: 'Sélectionner par motif…', run: epSelectByPattern },
         ]),
       });
       if (typeof redoLabel === 'function' && redoLabel()) {
-        extra.push({ label: `Rétablir : ${redoLabel()}`, kbd: 'Ctrl+Y', fn: () => redoLast() });
+        extra.push({ label: `Rétablir : ${redoLabel()}`, kbd: 'Ctrl+Y', run: () => redoLast() });
       }
-      return [...extra, 'sep', ...out];
+      return [...extra, '-', ...out];
     };
   }
 
