@@ -877,7 +877,7 @@ const driveIcon = (d) => (d.remote ? ICON_NETDRIVE : ICON_DRIVE);
 function renderHome() {
   const q = (tab?.filter || '').trim().toLowerCase();
   const match = (...fields) => !q || fields.some((f) => String(f || '').toLowerCase().includes(q));
-  const placesList = quickPlaces().filter((p) => match(p.name, p.path));
+  const placesList = q ? quickPlaces().filter((p) => match(p.name, p.path)) : [];
   const places = placesList.map((p) =>
     `<button class="card place-card" data-path="${esc(p.path)}"><span class="card-ico">${placeIcon(p)}</span><div class="info"><div class="title">${esc(p.name)}</div><div class="sub">${esc(p.path)}</div></div></button>`
   ).join('');
@@ -891,18 +891,26 @@ function renderHome() {
     const ring = d.total
       ? `<span class="drive-ring ${tone}" aria-hidden="true"><svg viewBox="0 0 44 44"><circle class="ring-bg" cx="22" cy="22" r="18"/><circle class="ring-fg" cx="22" cy="22" r="18" stroke-dasharray="${circ.toFixed(1)}" stroke-dashoffset="${off}"/></svg><b>${pct}%</b></span>`
       : `<span class="card-ico">${driveIcon(d)}</span>`;
+    const usedBytes = d.total ? Math.max(0, d.total - d.free) : 0;
     return `<button class="card drive-card" data-path="${esc(d.path)}"${d.remote ? ` title="${esc(d.remote)}"` : ''}>${ring}<div class="info"><div class="title">${esc(driveName(d))}</div>` +
-      (d.total ? `<div class="bar"><i class="${used > 0.9 ? 'full' : used > 0.75 ? 'warn' : ''}" style="width:${(used * 100).toFixed(1)}%"></i></div>` +
-        `<div class="sub">${fmtSize(d.free)} libres sur ${fmtSize(d.total)}</div>` : '') +
+      (d.total
+        ? `<div class="sub"><b>${fmtSize(d.free)}</b> libres sur ${fmtSize(d.total)}</div><div class="drive-meta">${fmtSize(usedBytes)} utilisés</div>`
+        : '') +
       `</div></button>`;
-  }).join('') + (match('réseau', 'reseau', 'nas', 'pc', 'partage') ? `<button class="card place-card" data-path="${NETWORK}"><span class="card-ico">${ICON_NETWORK}</span><div class="info"><div class="title">Réseau</div><div class="sub">PC et NAS du réseau, lecteurs réseau</div></div></button>` : '');
+  }).join('') + (match('réseau', 'reseau', 'nas', 'pc', 'partage') ? `<button class="card place-card" data-path="${NETWORK}"><span class="card-ico">${ICON_NETWORK}</span><div class="info"><div class="title">Réseau</div><div class="sub">PC et NAS du réseau, lecteurs partagés</div></div></button>` : '');
   const localDrives = shared.drives.filter((d) => d.total && !d.remote);
   const totBytes = localDrives.reduce((s, d) => s + (d.total || 0), 0);
   const freeBytes = localDrives.reduce((s, d) => s + (d.free || 0), 0);
-  const hero = !q ? `<section class="home-hero"><div class="home-hero-copy"><span class="home-eyebrow">KANE EXPLORER</span><h1>Espace de travail</h1><p>${localDrives.length} lecteur${localDrives.length > 1 ? 's' : ''} local${localDrives.length > 1 ? 'aux' : ''}${totBytes ? ` · <b>${fmtSize(freeBytes)}</b> libres sur ${fmtSize(totBytes)}` : ''}</p></div><div class="home-hero-pills">${quickPlaces().slice(0, 4).map((p) => `<button class="home-pill" data-path="${esc(p.path)}">${placeIcon(p)}<span>${esc(p.name)}</span></button>`).join('')}</div></section>` : '';
+  const usedPct = totBytes ? Math.round(((totBytes - freeBytes) / totBytes) * 100) : 0;
+  const hero = !q ? `<section class="home-hero"><div class="home-hero-copy"><span class="home-eyebrow">KANE EXPLORER</span><h1>Espace de travail</h1><p>${localDrives.length} lecteur${localDrives.length > 1 ? 's' : ''} local${localDrives.length > 1 ? 'aux' : ''}${totBytes ? ` · <b>${fmtSize(freeBytes)}</b> libres sur ${fmtSize(totBytes)} (${usedPct}% utilisés)` : ''}</p></div><div class="home-hero-actions"><button type="button" class="home-pill" id="home-act-search" title="Rechercher sur tout le PC (Ctrl+F)">🔍 Rechercher sur le PC</button><button type="button" class="home-pill" id="home-act-dual" title="Basculer le double panneau (F3)">◫ Double panneau</button><button type="button" class="home-pill" id="home-act-tab" title="Nouvel onglet (Ctrl+T)">＋ Nouvel onglet</button></div></section>` : '';
   const emptyHint = q && !places && !drives ? `<p class="empty">Aucun raccourci correspondant — appuyez sur <b>Entrée</b> pour rechercher « ${esc(tab.filter.trim())} » sur tout le PC.</p>` : '';
-  els.content.innerHTML = `<div class="home">${hero}${q ? '' : homePinnedHtml()}${drives ? `<h2>Lecteurs &amp; Stockage</h2><div class="cards drive-cards">${drives}</div>` : ''}${places ? `<h2>Accès rapide</h2><div class="cards">${places}</div>` : ''}${emptyHint}</div>`;
-  els.content.querySelectorAll('.home-pill[data-path]').forEach((b) => { b.onclick = () => navigate(b.dataset.path); });
+  els.content.innerHTML = `<div class="home">${hero}${drives ? `<h2>Lecteurs &amp; Stockage</h2><div class="cards drive-cards">${drives}</div>` : ''}${places ? `<h2>Dossiers correspondants</h2><div class="cards">${places}</div>` : ''}${emptyHint}</div>`;
+  const bSearch = document.getElementById('home-act-search');
+  if (bSearch) bSearch.onclick = () => { els.search?.focus(); els.search?.select(); };
+  const bDual = document.getElementById('home-act-dual');
+  if (bDual) bDual.onclick = () => { if (typeof toggleDualPane === 'function') toggleDualPane(); else document.getElementById('dual-btn')?.click(); };
+  const bTab = document.getElementById('home-act-tab');
+  if (bTab) bTab.onclick = () => { if (typeof addTab === 'function') addTab(HOME); };
 }
 
 function segments(path) {

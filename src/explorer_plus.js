@@ -622,7 +622,7 @@ async function epAppendRecentToHome() {
   const homeEl = content?.querySelector('.home');
   if (!homeEl || homeEl.querySelector('#ep-recent-sec')) return;
   try {
-    const allRecent = await invoke('list_recent_files', { limit: 16 });
+    const allRecent = await invoke('list_recent_files', { limit: 24 });
     if (!allRecent || !allRecent.length || !tab || tab.path !== HOME) return;
     const q = (tab.filter || '').trim().toLowerCase();
     const recent = q
@@ -631,7 +631,16 @@ async function epAppendRecentToHome() {
     if (!recent.length) return;
     if (homeEl.querySelector('#ep-recent-sec')) return;
 
-    const thumbExts = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'avif', 'heic', 'mp4', 'webm', 'mkv', 'mov']);
+    const imgExts = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'avif', 'heic']);
+    const vidExts = new Set(['mp4', 'webm', 'mkv', 'mov', 'avi']);
+    const thumbExts = new Set([...imgExts, ...vidExts]);
+    const kindOf = (r) => {
+      if (r.is_dir) return 'dir';
+      const ext = r.name.includes('.') ? r.name.split('.').pop().toLowerCase() : '';
+      if (imgExts.has(ext)) return 'img';
+      if (vidExts.has(ext)) return 'vid';
+      return 'doc';
+    };
     const iconHtml = (r) => {
       const ext = r.is_dir ? '' : (r.name.includes('.') ? r.name.split('.').pop().toLowerCase() : '');
       const fallback = typeof fileIcon === 'function'
@@ -647,16 +656,25 @@ async function epAppendRecentToHome() {
     sec.id = 'ep-recent-sec';
     sec.className = 'ep-recent-sec';
     sec.innerHTML = `
-      <h2>Fichiers récents</h2>
+      <div class="ep-recent-head">
+        <h2>Activité &amp; fichiers récents</h2>
+        <div class="ep-recent-filters" role="tablist" aria-label="Filtrer les fichiers récents">
+          <button type="button" class="ep-rf-pill active" data-kind="all">Tous</button>
+          <button type="button" class="ep-rf-pill" data-kind="dir">Dossiers</button>
+          <button type="button" class="ep-rf-pill" data-kind="img">Images</button>
+          <button type="button" class="ep-rf-pill" data-kind="vid">Vidéos</button>
+          <button type="button" class="ep-rf-pill" data-kind="doc">Autres</button>
+        </div>
+      </div>
       <div class="cards ep-recent-cards">
         ${recent.map((r, i) => {
           const parent = r.path.split(/[\\/]/).slice(0, -1).join('\\') || r.path;
           return `
-            <button class="card ep-recent-card" data-ri="${i}" title="${esc(r.path)}">
+            <button class="card ep-recent-card" data-ri="${i}" data-kind="${kindOf(r)}" title="${esc(r.path)}">
               ${iconHtml(r)}
               <div class="info">
-                <div class="title">${esc(r.name)}</div>
-                <div class="sub">${esc(parent)}</div>
+                <div class="title ep-recent-name">${esc(r.name)}</div>
+                <div class="sub ep-recent-dir">${esc(parent)}</div>
               </div>
             </button>
           `;
@@ -666,6 +684,15 @@ async function epAppendRecentToHome() {
     homeEl.append(sec);
     const emptyEl = homeEl.querySelector('.empty');
     if (emptyEl) emptyEl.remove();
+    sec.querySelectorAll('.ep-rf-pill').forEach((btn) => {
+      btn.onclick = () => {
+        const k = btn.dataset.kind;
+        sec.querySelectorAll('.ep-rf-pill').forEach((b) => b.classList.toggle('active', b === btn));
+        sec.querySelectorAll('.ep-recent-card').forEach((c) => {
+          c.hidden = k !== 'all' && c.dataset.kind !== k;
+        });
+      };
+    });
     sec.querySelectorAll('.ep-recent-thumb').forEach((img) => {
       img.addEventListener('error', () => {
         const card = img.closest('.ep-recent-card');
