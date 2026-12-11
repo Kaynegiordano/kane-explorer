@@ -193,7 +193,7 @@ function epPermanentDelete(entries) {
   const names = entries.slice(0, 5).map((e) => `<li>${esc(e.name)}</li>`).join('');
   const extra = entries.length > 5 ? `<li>… et ${entries.length - 5} autre(s)</li>` : '';
   openModal(`
-    <h3 style="color:#f87171">Supprimer définitivement ?</h3>
+    <h3 style="color:var(--danger)">Supprimer définitivement ?</h3>
     <p>Ces ${entries.length > 1 ? `${entries.length} éléments seront supprimés` : 'élément sera supprimé'} <strong>sans passer par la Corbeille</strong>. Cette action est irréversible.</p>
     <ul class="ep-del-list">${names}${extra}</ul>
     <div class="modal-actions">
@@ -664,6 +664,19 @@ async function epAppendRecentToHome() {
       </div>
     `;
     homeEl.append(sec);
+    const emptyEl = homeEl.querySelector('.empty');
+    if (emptyEl) emptyEl.remove();
+    sec.querySelectorAll('.ep-recent-thumb').forEach((img) => {
+      img.addEventListener('error', () => {
+        const card = img.closest('.ep-recent-card');
+        const r = card ? recent[+card.dataset.ri] : null;
+        if (!r || typeof fileIcon !== 'function') return;
+        const ext = r.name.includes('.') ? r.name.split('.').pop().toLowerCase() : '';
+        const wrap = document.createElement('span');
+        wrap.innerHTML = fileIcon({ name: r.name, path: r.path, is_dir: r.is_dir, ext });
+        if (wrap.firstElementChild) img.replaceWith(wrap.firstElementChild);
+      }, { once: true });
+    });
     sec.querySelectorAll('.ep-recent-card').forEach((b) => {
       const r = recent[+b.dataset.ri];
       b.onclick = () => {

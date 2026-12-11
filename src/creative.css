@@ -522,6 +522,8 @@ body.no-anim .arch-card.wait .cc-bar i { animation: none; width: 100%; opacity: 
 .pv-ai-label span { font-size: 11px; }
 .pv-model-desc { font-size: 12px; color: var(--muted); white-space: pre-line; margin: 0 0 6px; max-height: 150px; overflow: auto; }
 .pv-model-warn { font-size: 12px; color: #b45309; margin: 8px 0 0; }
+:root[data-theme="dark"] .pv-model-warn { color: #fcd34d; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .pv-model-warn { color: #fcd34d; } }
 .badge.kaneos-comp { cursor: pointer; }
 .badge.kaneos-comp:hover { color: var(--accent); border-color: var(--accent); }
 
@@ -594,7 +596,6 @@ body.no-anim .arch-card.wait .cc-bar i { animation: none; width: 100%; opacity: 
 #nav-trash .count:empty { display: none; }
 .trash-bar { background: color-mix(in srgb, var(--danger) 5%, var(--panel)); }
 .trash-bar > svg { stroke: var(--danger); }
-.btn.danger { color: var(--danger); }
 .pv-actions .danger { color: var(--danger); }
 
 /* Regroupement (groups.js, 1.23.0) */
@@ -1086,6 +1087,21 @@ body.no-anim .arch-card.wait .cc-bar i { animation: none; width: 100%; opacity: 
   color: #b45309;
 }
 :root[data-theme="dark"] .ep-blocked-banner { color: #fcd34d; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .ep-blocked-banner { color: #fcd34d; } }
+.modal-actions {
+  display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap;
+  margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border);
+}
+.modal-actions .grow { flex: 1; }
+.modal-actions button {
+  height: 32px; padding: 0 14px; border-radius: 7px; border: 1px solid var(--border);
+  background: var(--bg); color: var(--text); font-size: 13px; font-weight: 500; white-space: nowrap;
+}
+.modal-actions button:hover:not(:disabled) { border-color: var(--accent); background: var(--hover); }
+.modal-actions button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+.modal-actions button.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 88%, #000); }
+.modal-actions button.danger { background: var(--danger); border-color: var(--danger); color: #fff; font-weight: 600; }
+.modal-actions button.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 88%, #000); }
 .ep-blocked-banner button {
   background: #f59e0b;
   color: #111;
