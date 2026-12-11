@@ -1,7 +1,7 @@
 {
   "name": "kane-explorer",
   "private": true,
-  "version": "1.31.2",
+  "version": "1.31.3",
   "scripts": {
     "tauri": "tauri",
     "dev": "tauri dev",
