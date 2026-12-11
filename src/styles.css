@@ -396,3 +396,76 @@ body.single-click .item:hover .name span, body.single-click .item:hover .label {
   .act span { display: none; }
   .preview { width: 260px !important; }
 }
+
+/* ===== Kane Explorer 1.33 — Next-Gen Dashboard, Circular Storage Rings & Crisp Chrome ===== */
+.home {
+  background: radial-gradient(ellipse 68% 42% at 10% 0%, color-mix(in srgb, var(--accent) 12%, transparent), transparent 64%), var(--bg);
+}
+.home-hero {
+  display: flex; align-items: flex-end; justify-content: space-between; gap: 18px; flex-wrap: wrap;
+  padding: 22px 24px; margin-bottom: 22px; border-radius: 16px;
+  background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 13%, var(--panel)), var(--panel));
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+}
+.home-hero-copy { display: flex; flex-direction: column; gap: 4px; }
+.home-eyebrow {
+  display: inline-flex; width: fit-content; padding: 3px 9px; border-radius: 999px;
+  font-size: 10px; font-weight: 700; letter-spacing: .14em; text-transform: uppercase;
+  background: var(--accent-soft); border: 1px solid color-mix(in srgb, var(--accent) 34%, transparent); color: var(--accent);
+}
+.home-hero h1 { margin: 4px 0 2px; font-size: 26px; font-weight: 700; letter-spacing: -.03em; color: var(--text); }
+.home-hero p { margin: 0; font-size: 13px; color: var(--muted); }
+.home-hero p b { color: var(--text); font-weight: 600; }
+.home-hero-pills { display: flex; gap: 8px; flex-wrap: wrap; }
+.home-pill {
+  display: inline-flex; align-items: center; gap: 7px; padding: 7px 12px; border-radius: 999px;
+  background: var(--panel); border: 1px solid var(--border); color: var(--text); font-size: 12.5px; font-weight: 500;
+  transition: border-color .15s, background .15s, transform .15s;
+}
+.home-pill svg, .home-pill .ficon { width: 15px; height: 15px; flex: none; }
+.home-pill:hover { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); transform: translateY(-1px); }
+
+.home h2 { font-size: 11.5px; font-weight: 700; letter-spacing: .1em; text-transform: uppercase; color: var(--muted); margin: 20px 0 10px; }
+.home .cards { gap: 12px; }
+.home .card {
+  position: relative; overflow: hidden; padding: 14px 16px; border-radius: 13px;
+  background: var(--panel); border: 1px solid var(--border);
+  transition: border-color .15s, background .15s, transform .15s, box-shadow .15s;
+}
+.home .card::before {
+  content: ""; position: absolute; inset: 0 0 auto 0; height: 2px;
+  background: var(--accent); opacity: 0; transition: opacity .15s;
+}
+.home .card:hover {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  transform: translateY(-2px);
+  box-shadow: 0 10px 24px rgba(0, 0, 0, .14);
+}
+.home .card:hover::before { opacity: 1; }
+.card-ico {
+  flex: none; width: 42px; height: 42px; border-radius: 11px; display: grid; place-items: center;
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg)); border: 1px solid var(--border);
+}
+.card-ico svg, .card-ico .ficon { width: 24px; height: 24px; }
+
+/* Circular SVG storage donut on Drive cards */
+.drive-ring {
+  position: relative; flex: none; width: 48px; height: 48px; display: grid; place-items: center;
+}
+.drive-ring svg { width: 48px; height: 48px; transform: rotate(-90deg); }
+.drive-ring .ring-bg { fill: none; stroke: var(--border); stroke-width: 4; }
+.drive-ring .ring-fg { fill: none; stroke: var(--accent); stroke-width: 4; stroke-linecap: round; transition: stroke-dashoffset .35s ease; }
+.drive-ring.warn .ring-fg { stroke: #f59e0b; }
+.drive-ring.danger .ring-fg { stroke: var(--danger); }
+.drive-ring b { position: absolute; font: 700 11px "Cascadia Mono", Consolas, monospace; color: var(--text); }
+.card .bar i.warn { background: #f59e0b; }
+
+/* Recent files high-contrast cards */
+.ep-recent-card .ep-recent-name { color: var(--text) !important; font-weight: 600; font-size: 13px; }
+.ep-recent-card .ep-recent-dir { color: var(--muted) !important; font-size: 11.5px; }
+.ep-recent-thumb { border-radius: 8px; border: 1px solid var(--border); }
+
+/* Modernized address pills & tabs */
+.crumb { border-radius: 7px; padding: 3px 8px; transition: background .12s, color .12s; }
+.tab { border-radius: 9px 9px 0 0; }
+.tab.active { box-shadow: inset 0 2px 0 var(--accent); }

@@ -879,18 +879,30 @@ function renderHome() {
   const match = (...fields) => !q || fields.some((f) => String(f || '').toLowerCase().includes(q));
   const placesList = quickPlaces().filter((p) => match(p.name, p.path));
   const places = placesList.map((p) =>
-    `<button class="card" data-path="${esc(p.path)}">${placeIcon(p)}<div class="info"><div class="title">${esc(p.name)}</div><div class="sub">${esc(p.path)}</div></div></button>`
+    `<button class="card place-card" data-path="${esc(p.path)}"><span class="card-ico">${placeIcon(p)}</span><div class="info"><div class="title">${esc(p.name)}</div><div class="sub">${esc(p.path)}</div></div></button>`
   ).join('');
   const drivesList = shared.drives.filter((d) => match(driveName(d), d.path, d.remote));
   const drives = drivesList.map((d) => {
-    const used = d.total ? (d.total - d.free) / d.total : 0;
-    return `<button class="card" data-path="${esc(d.path)}"${d.remote ? ` title="${esc(d.remote)}"` : ''}>${driveIcon(d)}<div class="info"><div class="title">${esc(driveName(d))}</div>` +
-      (d.total ? `<div class="bar"><i class="${used > 0.9 ? 'full' : ''}" style="width:${(used * 100).toFixed(1)}%"></i></div>` +
+    const used = d.total ? Math.max(0, Math.min(1, (d.total - d.free) / d.total)) : 0;
+    const pct = Math.round(used * 100);
+    const circ = 2 * Math.PI * 18;
+    const off = (circ * (1 - used)).toFixed(1);
+    const tone = used >= 0.9 ? 'danger' : used >= 0.75 ? 'warn' : 'ok';
+    const ring = d.total
+      ? `<span class="drive-ring ${tone}" aria-hidden="true"><svg viewBox="0 0 44 44"><circle class="ring-bg" cx="22" cy="22" r="18"/><circle class="ring-fg" cx="22" cy="22" r="18" stroke-dasharray="${circ.toFixed(1)}" stroke-dashoffset="${off}"/></svg><b>${pct}%</b></span>`
+      : `<span class="card-ico">${driveIcon(d)}</span>`;
+    return `<button class="card drive-card" data-path="${esc(d.path)}"${d.remote ? ` title="${esc(d.remote)}"` : ''}>${ring}<div class="info"><div class="title">${esc(driveName(d))}</div>` +
+      (d.total ? `<div class="bar"><i class="${used > 0.9 ? 'full' : used > 0.75 ? 'warn' : ''}" style="width:${(used * 100).toFixed(1)}%"></i></div>` +
         `<div class="sub">${fmtSize(d.free)} libres sur ${fmtSize(d.total)}</div>` : '') +
       `</div></button>`;
-  }).join('') + (match('réseau', 'reseau', 'nas', 'pc', 'partage') ? `<button class="card" data-path="${NETWORK}">${ICON_NETWORK}<div class="info"><div class="title">Réseau</div><div class="sub">PC et NAS du réseau, lecteurs réseau</div></div></button>` : '');
+  }).join('') + (match('réseau', 'reseau', 'nas', 'pc', 'partage') ? `<button class="card place-card" data-path="${NETWORK}"><span class="card-ico">${ICON_NETWORK}</span><div class="info"><div class="title">Réseau</div><div class="sub">PC et NAS du réseau, lecteurs réseau</div></div></button>` : '');
+  const localDrives = shared.drives.filter((d) => d.total && !d.remote);
+  const totBytes = localDrives.reduce((s, d) => s + (d.total || 0), 0);
+  const freeBytes = localDrives.reduce((s, d) => s + (d.free || 0), 0);
+  const hero = !q ? `<section class="home-hero"><div class="home-hero-copy"><span class="home-eyebrow">KANE EXPLORER</span><h1>Espace de travail</h1><p>${localDrives.length} lecteur${localDrives.length > 1 ? 's' : ''} local${localDrives.length > 1 ? 'aux' : ''}${totBytes ? ` · <b>${fmtSize(freeBytes)}</b> libres sur ${fmtSize(totBytes)}` : ''}</p></div><div class="home-hero-pills">${quickPlaces().slice(0, 4).map((p) => `<button class="home-pill" data-path="${esc(p.path)}">${placeIcon(p)}<span>${esc(p.name)}</span></button>`).join('')}</div></section>` : '';
   const emptyHint = q && !places && !drives ? `<p class="empty">Aucun raccourci correspondant — appuyez sur <b>Entrée</b> pour rechercher « ${esc(tab.filter.trim())} » sur tout le PC.</p>` : '';
-  els.content.innerHTML = `<div class="home">${q ? '' : homePinnedHtml()}${places ? `<h2>Accès rapide</h2><div class="cards">${places}</div>` : ''}${drives ? `<h2>Lecteurs</h2><div class="cards">${drives}</div>` : ''}${emptyHint}</div>`;
+  els.content.innerHTML = `<div class="home">${hero}${q ? '' : homePinnedHtml()}${drives ? `<h2>Lecteurs &amp; Stockage</h2><div class="cards drive-cards">${drives}</div>` : ''}${places ? `<h2>Accès rapide</h2><div class="cards">${places}</div>` : ''}${emptyHint}</div>`;
+  els.content.querySelectorAll('.home-pill[data-path]').forEach((b) => { b.onclick = () => navigate(b.dataset.path); });
 }
 
 function segments(path) {
