@@ -616,20 +616,83 @@ async function epRunContentSearch(query) {
 
 /* ---------------- Fichiers récents sur l'Accueil ---------------- */
 
-async function epAppendRecentToHome() {
-  if (!tab || tab.path !== HOME) return;
-  const content = document.getElementById('content');
+const EP_RECENT_INITIAL = 6;
+let epRecentSeq = 0;
+
+function epGetHiddenRecent() {
+  const list = store.get('recentHidden', []);
+  return Array.isArray(list) ? list : [];
+}
+
+function epHideRecentPath(path) {
+  const key = String(path || '').toLowerCase();
+  if (!key) return;
+  const list = epGetHiddenRecent().filter((x) => x !== key);
+  list.unshift(key);
+  store.set('recentHidden', list.slice(0, 200));
+  epRefreshHomeRecent();
+}
+
+function epResetHiddenRecent() {
+  store.set('recentHidden', []);
+  epRefreshHomeRecent();
+}
+
+function epToggleHomeRecent(forceState) {
+  const next = typeof forceState === 'boolean' ? forceState : !prefs.showHomeRecent;
+  savePref('showHomeRecent', next);
+  epRefreshHomeRecent();
+}
+
+function epRefreshHomeRecent() {
+  document.querySelectorAll('.home #ep-recent-sec').forEach((el) => el.remove());
+  document.querySelectorAll('.content').forEach((c) => {
+    if (c.querySelector('.home')) epAppendRecentToHome(c);
+  });
+}
+
+async function epAppendRecentToHome(containerEl) {
+  const content = containerEl || els?.content || document.getElementById('content');
   const homeEl = content?.querySelector('.home');
   if (!homeEl || homeEl.querySelector('#ep-recent-sec')) return;
+  const q = (tab?.path === HOME ? (tab.filter || '') : '').trim().toLowerCase();
+
+  if (!prefs.showHomeRecent) {
+    if (q) return;
+    const sec = document.createElement('div');
+    sec.id = 'ep-recent-sec';
+    sec.className = 'ep-recent-sec is-collapsed';
+    sec.innerHTML = `
+      <div class="ep-recent-collapsed">
+        <button type="button" class="ep-recent-toggle" aria-expanded="false" title="Afficher les fichiers récents">
+          <span class="ep-recent-chev" aria-hidden="true">▸</span>
+          <span>Activité &amp; fichiers récents</span>
+        </button>
+        <button type="button" class="ep-rf-pill ep-recent-btn-toggle">Afficher</button>
+      </div>
+    `;
+    sec.querySelectorAll('.ep-recent-toggle, .ep-recent-btn-toggle').forEach((btn) => {
+      btn.onclick = () => epToggleHomeRecent(true);
+    });
+    homeEl.append(sec);
+    return;
+  }
+
+  const seq = String(++epRecentSeq);
+  homeEl.dataset.epRecentSeq = seq;
   try {
     const allRecent = await invoke('list_recent_files', { limit: 24 });
-    if (!allRecent || !allRecent.length || !tab || tab.path !== HOME) return;
-    const q = (tab.filter || '').trim().toLowerCase();
-    const recent = q
-      ? allRecent.filter((r) => r.name.toLowerCase().includes(q) || r.path.toLowerCase().includes(q))
-      : allRecent;
-    if (!recent.length) return;
+    if (homeEl.dataset.epRecentSeq !== seq || !prefs.showHomeRecent || !homeEl.isConnected) return;
     if (homeEl.querySelector('#ep-recent-sec')) return;
+
+    const hiddenList = epGetHiddenRecent();
+    const hiddenSet = new Set(hiddenList);
+    const visibleAll = (allRecent || []).filter((r) => !hiddenSet.has(String(r.path || '').toLowerCase()));
+    const recent = q
+      ? visibleAll.filter((r) => r.name.toLowerCase().includes(q) || r.path.toLowerCase().includes(q))
+      : visibleAll;
+    if (!recent.length && !hiddenList.length) return;
+    if (!recent.length && q) return;
 
     const imgExts = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'avif', 'heic']);
     const vidExts = new Set(['mp4', 'webm', 'mkv', 'mov', 'avi']);
@@ -657,13 +720,17 @@ async function epAppendRecentToHome() {
     sec.className = 'ep-recent-sec';
     sec.innerHTML = `
       <div class="ep-recent-head">
-        <h2>Activité &amp; fichiers récents</h2>
+        <button type="button" class="ep-recent-toggle" aria-expanded="true" title="Masquer les fichiers récents">
+          <span class="ep-recent-chev" aria-hidden="true">▾</span>
+          <h2>Activité &amp; fichiers récents</h2>
+        </button>
         <div class="ep-recent-filters" role="tablist" aria-label="Filtrer les fichiers récents">
           <button type="button" class="ep-rf-pill active" data-kind="all">Tous</button>
           <button type="button" class="ep-rf-pill" data-kind="dir">Dossiers</button>
           <button type="button" class="ep-rf-pill" data-kind="img">Images</button>
           <button type="button" class="ep-rf-pill" data-kind="vid">Vidéos</button>
           <button type="button" class="ep-rf-pill" data-kind="doc">Autres</button>
+          <button type="button" class="ep-rf-pill ep-rf-hide" title="Masquer les fichiers récents">Masquer</button>
         </div>
       </div>
       <div class="cards ep-recent-cards">
@@ -680,17 +747,66 @@ async function epAppendRecentToHome() {
           `;
         }).join('')}
       </div>
+      <p class="ep-recent-empty" hidden>Aucun élément dans cette catégorie.</p>
+      <div class="ep-recent-foot">
+        <button type="button" class="ep-rf-pill ep-recent-more" hidden></button>
+        ${hiddenList.length ? `<button type="button" class="ep-recent-reset">Réafficher ${hiddenList.length} élément${hiddenList.length > 1 ? 's' : ''} masqué${hiddenList.length > 1 ? 's' : ''}</button>` : ''}
+      </div>
     `;
     homeEl.append(sec);
     const emptyEl = homeEl.querySelector('.empty');
-    if (emptyEl) emptyEl.remove();
-    sec.querySelectorAll('.ep-rf-pill').forEach((btn) => {
+    if (emptyEl && recent.length) emptyEl.remove();
+
+    let activeKind = 'all';
+    let expanded = !!q;
+    const cards = [...sec.querySelectorAll('.ep-recent-card')];
+    const moreBtn = sec.querySelector('.ep-recent-more');
+    const emptyMsg = sec.querySelector('.ep-recent-empty');
+
+    const applyView = () => {
+      const matching = cards.filter((c) => activeKind === 'all' || c.dataset.kind === activeKind);
+      const limit = expanded ? matching.length : EP_RECENT_INITIAL;
+      let shown = 0;
+      cards.forEach((c) => {
+        const ok = activeKind === 'all' || c.dataset.kind === activeKind;
+        if (ok && shown < limit) {
+          c.hidden = false;
+          shown++;
+        } else {
+          c.hidden = true;
+        }
+      });
+      if (emptyMsg) emptyMsg.hidden = matching.length > 0;
+      if (moreBtn) {
+        if (matching.length > EP_RECENT_INITIAL) {
+          moreBtn.hidden = false;
+          moreBtn.textContent = expanded
+            ? 'Réduire'
+            : `Voir plus (+${matching.length - EP_RECENT_INITIAL})`;
+        } else {
+          moreBtn.hidden = true;
+        }
+      }
+    };
+    applyView();
+
+    sec.querySelector('.ep-recent-toggle').onclick = () => epToggleHomeRecent(false);
+    sec.querySelector('.ep-rf-hide').onclick = () => epToggleHomeRecent(false);
+    if (moreBtn) {
+      moreBtn.onclick = () => {
+        expanded = !expanded;
+        applyView();
+      };
+    }
+    const resetBtn = sec.querySelector('.ep-recent-reset');
+    if (resetBtn) resetBtn.onclick = () => epResetHiddenRecent();
+
+    sec.querySelectorAll('.ep-rf-pill[data-kind]').forEach((btn) => {
       btn.onclick = () => {
-        const k = btn.dataset.kind;
-        sec.querySelectorAll('.ep-rf-pill').forEach((b) => b.classList.toggle('active', b === btn));
-        sec.querySelectorAll('.ep-recent-card').forEach((c) => {
-          c.hidden = k !== 'all' && c.dataset.kind !== k;
-        });
+        activeKind = btn.dataset.kind;
+        expanded = !!q;
+        sec.querySelectorAll('.ep-rf-pill[data-kind]').forEach((b) => b.classList.toggle('active', b === btn));
+        applyView();
       };
     });
     sec.querySelectorAll('.ep-recent-thumb').forEach((img) => {
@@ -712,12 +828,20 @@ async function epAppendRecentToHome() {
       };
       b.oncontextmenu = (ev) => {
         ev.preventDefault();
+        ev.stopPropagation();
         const dir = r.path.split(/[\\/]/).slice(0, -1).join('\\');
-        showMenu(ev.clientX, ev.clientY, [
+        const hiddenCount = epGetHiddenRecent().length;
+        const items = [
           { label: 'Ouvrir', run: () => (r.is_dir ? navigate(r.path) : invoke('open_path', { path: r.path })) },
           { label: 'Ouvrir l’emplacement du fichier', run: () => navigate(dir) },
+          '-',
+          { label: 'Masquer des fichiers récents', run: () => epHideRecentPath(r.path) },
+          ...(hiddenCount ? [{ label: `Réafficher les éléments masqués (${hiddenCount})`, run: epResetHiddenRecent }] : []),
+          { label: 'Masquer toute la section', run: () => epToggleHomeRecent(false) },
+          '-',
           { label: 'Propriétés Windows', run: () => invoke('properties', { paths: [r.path] }) },
-        ]);
+        ];
+        showMenu(ev.clientX, ev.clientY, items);
       };
     });
   } catch (_) {}
@@ -788,6 +912,8 @@ async function epAppendRecentToHome() {
         { label: `${prefs.showExt ? '✓ ' : ''}Extensions de fichiers`, run: epToggleExtensions },
         { label: `${prefs.itemCheckboxes ? '✓ ' : ''}Cases à cocher des éléments`, run: epToggleCheckboxes },
         { label: `${prefs.showHidden ? '✓ ' : ''}Éléments masqués`, kbd: 'Ctrl+H', run: () => document.getElementById('act-hidden')?.click() },
+        '-',
+        { label: `${prefs.showHomeRecent ? '✓ ' : ''}Fichiers récents sur l’accueil`, run: () => epToggleHomeRecent() },
       ]);
     });
   }
@@ -965,6 +1091,8 @@ async function epAppendRecentToHome() {
           { label: `${prefs.showExt ? '✓ ' : ''}Extensions de fichiers`, run: epToggleExtensions },
           { label: `${prefs.itemCheckboxes ? '✓ ' : ''}Cases à cocher des éléments`, run: epToggleCheckboxes },
           { label: `${prefs.showHidden ? '✓ ' : ''}Éléments masqués`, kbd: 'Ctrl+H', run: () => document.getElementById('act-hidden')?.click() },
+          '-',
+          { label: `${prefs.showHomeRecent ? '✓ ' : ''}Fichiers récents sur l’accueil`, run: () => epToggleHomeRecent() },
         ]),
       });
       extra.push({

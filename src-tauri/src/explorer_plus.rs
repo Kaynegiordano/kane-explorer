@@ -439,7 +439,7 @@ pub fn list_recent_files(limit: usize) -> Vec<RecentItem> {
                 continue;
             }
             let pb = Path::new(&target);
-            if !pb.exists() {
+            if !pb.exists() || pb.file_name().is_none() {
                 continue;
             }
             let name = pb.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| target.clone());

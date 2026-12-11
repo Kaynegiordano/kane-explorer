@@ -78,10 +78,11 @@ const prefs = {
   dayTo: store.get('dayTo', '20:00'),                // …jusqu'à (sombre le reste du temps)
   accent: store.get('accent', ''),                   // '' = couleur d'origine, sinon #rrggbb
   density: store.get('density', 'comfortable'),      // comfortable | compact     // images / vidéos : visionneuse de Kane (navigation image par image)
+  showHomeRecent: store.get('showHomeRecent', false), // afficher « Activité & fichiers récents » sur l'accueil
 };
 const DEFAULT_OPTIONS = {
   openFolders: 'same', clickMode: 'folders', updateMode: 'notify', startup: 'restore', startPath: '',
-  showExt: true, foldersFirst: true, confirmDelete: false, showHidden: false, showProtected: false, animations: true, viewerOnOpen: true, peek: true, radial: true, guardExplorer: true, archiver: '', theme: 'auto', dayFrom: '07:00', dayTo: '20:00', accent: '', density: 'comfortable',
+  showExt: true, foldersFirst: true, confirmDelete: false, showHidden: false, showProtected: false, animations: true, viewerOnOpen: true, peek: true, radial: true, guardExplorer: true, archiver: '', theme: 'auto', dayFrom: '07:00', dayTo: '20:00', accent: '', density: 'comfortable', showHomeRecent: false,
 };
 
 /** Apparence : thème, couleur d'accent, densité des lignes. */
@@ -712,6 +713,11 @@ function render(deferWindow = false) {
 }
 
 window.addEventListener('storage', (ev) => {
+  if ((ev.key === 'kane.showHomeRecent' || ev.key === 'kane.recentHidden') && tab) {
+    prefs.showHomeRecent = store.get('showHomeRecent', false);
+    if (isHomeView() && typeof epRefreshHomeRecent === 'function') epRefreshHomeRecent();
+    return;
+  }
   if (ev.key !== 'kane.viewByFolder' || !tab) return;
   kFolderViewsCache = null;
   try {
@@ -911,6 +917,7 @@ function renderHome() {
   if (bDual) bDual.onclick = () => { if (typeof toggleDualPane === 'function') toggleDualPane(); else document.getElementById('dual-btn')?.click(); };
   const bTab = document.getElementById('home-act-tab');
   if (bTab) bTab.onclick = () => { if (typeof addTab === 'function') addTab(HOME); };
+  if (typeof epAppendRecentToHome === 'function') epAppendRecentToHome(els.content);
 }
 
 function segments(path) {
@@ -1429,7 +1436,15 @@ document.addEventListener('wheel', (ev) => {
     if (dir > 0) goBack(); else goForward();
     return;
   }
-  if (isHomeView()) return;
+  if (isHomeView()) {
+    showMenu(ev.clientX, ev.clientY, [
+      { label: (prefs.showHomeRecent ? '✓ ' : '') + 'Afficher les fichiers récents', run: () => { if (typeof epToggleHomeRecent === 'function') epToggleHomeRecent(); else { savePref('showHomeRecent', !prefs.showHomeRecent); renderHome(); } } },
+      { label: 'Actualiser', kbd: 'F5', run: () => refresh(true) },
+      '-',
+      { label: 'Options des dossiers…', kbd: 'Ctrl+,', run: openOptions },
+    ]);
+    return;
+  }
   setZoomLevel(zoomLevelIndex() + dir);              // Ctrl + molette : plus grand / plus petit
 }, { passive: false });
 
@@ -2130,7 +2145,15 @@ els.content.addEventListener('contextmenu', (ev) => {
     ]);
     return;
   }
-  if (isHomeView()) return;
+  if (isHomeView()) {
+    showMenu(ev.clientX, ev.clientY, [
+      { label: (prefs.showHomeRecent ? '✓ ' : '') + 'Afficher les fichiers récents', run: () => { if (typeof epToggleHomeRecent === 'function') epToggleHomeRecent(); else { savePref('showHomeRecent', !prefs.showHomeRecent); renderHome(); } } },
+      { label: 'Actualiser', kbd: 'F5', run: () => refresh(true) },
+      '-',
+      { label: 'Options des dossiers…', kbd: 'Ctrl+,', run: openOptions },
+    ]);
+    return;
+  }
   const it = ev.target.closest('.item');
   if (it) {
     const i = +it.dataset.i;
@@ -2309,7 +2332,16 @@ document.addEventListener('keydown', (ev) => {
   if (ev.altKey && ev.key === 'Enter') { ev.preventDefault(); showProperties(); return; }
   if ((ev.shiftKey && ev.key === 'F10') || ev.key === 'ContextMenu') {
     ev.preventDefault();
-    if (isHomeView()) return;
+    if (isHomeView()) {
+      const r = els.content.getBoundingClientRect();
+      showMenu(r.left + 40, r.top + 40, [
+        { label: (prefs.showHomeRecent ? '✓ ' : '') + 'Afficher les fichiers récents', run: () => { if (typeof epToggleHomeRecent === 'function') epToggleHomeRecent(); else { savePref('showHomeRecent', !prefs.showHomeRecent); renderHome(); } } },
+        { label: 'Actualiser', kbd: 'F5', run: () => refresh(true) },
+        '-',
+        { label: 'Options des dossiers…', kbd: 'Ctrl+,', run: openOptions },
+      ]);
+      return;
+    }
     const el = itemEl(tab.focus);
     const r = el ? el.getBoundingClientRect() : els.content.getBoundingClientRect();
     showMenu(r.left + 40, r.top + (el ? r.height : 40), tab.selected.size ? itemMenu() : blankMenu());
@@ -2471,6 +2503,7 @@ function openOptions() {
     </fieldset>
     <fieldset><legend>Affichage</legend>
       ${check('showExt', 'Afficher les extensions des fichiers')}
+      ${check('showHomeRecent', 'Afficher « Activité & fichiers récents » sur l’accueil')}
       ${check('showHidden', 'Afficher les fichiers et dossiers masqués')}
       ${check('showProtected', 'Afficher les fichiers protégés du système d\u2019exploitation')}
       ${check('foldersFirst', 'Afficher les dossiers avant les fichiers')}

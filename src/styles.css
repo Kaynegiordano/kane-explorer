@@ -427,7 +427,21 @@ body.single-click .item:hover .name span, body.single-click .item:hover .label {
 .drive-meta { font-size: 11px; color: var(--muted); opacity: .82; margin-top: 2px; }
 .ep-recent-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 22px 0 10px; }
 .ep-recent-head h2 { margin: 0 !important; }
-.ep-recent-filters { display: flex; gap: 6px; flex-wrap: wrap; }
+.ep-recent-toggle {
+  display: inline-flex; align-items: center; gap: 7px; padding: 4px 6px 4px 2px; border: 0;
+  background: transparent; color: var(--muted); font-size: 11.5px; font-weight: 700;
+  letter-spacing: .1em; text-transform: uppercase; cursor: pointer; border-radius: 7px;
+  transition: color .15s, background .15s;
+}
+.ep-recent-toggle:hover { color: var(--text); background: var(--hover); }
+.ep-recent-toggle h2 { color: inherit; }
+.ep-recent-chev { font-size: 12px; line-height: 1; opacity: .85; width: 12px; text-align: center; }
+.ep-recent-collapsed {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  margin-top: 22px; padding: 8px 12px; border-radius: 12px;
+  border: 1px dashed var(--border); background: color-mix(in srgb, var(--panel) 55%, transparent);
+}
+.ep-recent-filters { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .ep-rf-pill {
   padding: 5px 12px; border-radius: 999px; border: 1px solid var(--border);
   background: var(--panel); color: var(--muted); font-size: 12px; font-weight: 500; cursor: pointer;
@@ -435,7 +449,16 @@ body.single-click .item:hover .name span, body.single-click .item:hover .label {
 }
 .ep-rf-pill:hover { color: var(--text); border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
 .ep-rf-pill.active { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+.ep-rf-hide { margin-left: 4px; background: transparent; border-style: dashed; }
+.ep-rf-hide:hover { background: var(--hover); }
 .ep-recent-card[hidden] { display: none !important; }
+.ep-recent-empty { margin: 8px 0 4px; font-size: 12.5px; color: var(--muted); }
+.ep-recent-foot { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 12px; }
+.ep-recent-reset {
+  padding: 4px 8px; border: 0; background: transparent; color: var(--muted); font-size: 12px;
+  cursor: pointer; border-radius: 6px; text-decoration: underline; text-underline-offset: 2px;
+}
+.ep-recent-reset:hover { color: var(--text); }
 
 /* Recent files high-contrast cards */
 .ep-recent-card .ep-recent-name, .ep-recent-card .title { color: var(--text) !important; font-weight: 600; font-size: 13px; }
