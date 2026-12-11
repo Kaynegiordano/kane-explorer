@@ -908,15 +908,13 @@ function renderHome() {
   const totBytes = localDrives.reduce((s, d) => s + (d.total || 0), 0);
   const freeBytes = localDrives.reduce((s, d) => s + (d.free || 0), 0);
   const usedPct = totBytes ? Math.round(((totBytes - freeBytes) / totBytes) * 100) : 0;
-  const hero = !q ? `<section class="home-hero"><div class="home-hero-copy"><span class="home-eyebrow">KANE EXPLORER</span><h1>Espace de travail</h1><p>${localDrives.length} lecteur${localDrives.length > 1 ? 's' : ''} local${localDrives.length > 1 ? 'aux' : ''}${totBytes ? ` · <b>${fmtSize(freeBytes)}</b> libres sur ${fmtSize(totBytes)} (${usedPct}% utilisés)` : ''}</p></div><div class="home-hero-actions"><button type="button" class="home-pill" id="home-act-search" title="Rechercher sur tout le PC (Ctrl+F)">🔍 Rechercher sur le PC</button><button type="button" class="home-pill" id="home-act-dual" title="Basculer le double panneau (F3)">◫ Double panneau</button><button type="button" class="home-pill" id="home-act-tab" title="Nouvel onglet (Ctrl+T)">＋ Nouvel onglet</button></div></section>` : '';
+  const hero = !q ? `<section class="home-hero"><div class="home-hero-copy"><span class="home-eyebrow">KANE EXPLORER</span><h1>Espace de travail</h1><p>${localDrives.length} lecteur${localDrives.length > 1 ? 's' : ''} local${localDrives.length > 1 ? 'aux' : ''}${totBytes ? ` · <b>${fmtSize(freeBytes)}</b> libres sur ${fmtSize(totBytes)} (${usedPct}% utilisés)` : ''}</p></div><div class="home-hero-actions"><button type="button" class="home-pill" data-home-act="dual" title="Basculer le double panneau (Ctrl+Maj+D)">◫ Double panneau</button><button type="button" class="home-pill" data-home-act="tab" title="Nouvel onglet (Ctrl+T)">＋ Nouvel onglet</button></div></section>` : '';
   const emptyHint = q && !places && !drives ? `<p class="empty">Aucun raccourci correspondant — appuyez sur <b>Entrée</b> pour rechercher « ${esc(tab.filter.trim())} » sur tout le PC.</p>` : '';
   els.content.innerHTML = `<div class="home">${hero}${drives ? `<h2>Lecteurs &amp; Stockage</h2><div class="cards drive-cards">${drives}</div>` : ''}${places ? `<h2>Dossiers correspondants</h2><div class="cards">${places}</div>` : ''}${emptyHint}</div>`;
-  const bSearch = document.getElementById('home-act-search');
-  if (bSearch) bSearch.onclick = () => { els.search?.focus(); els.search?.select(); };
-  const bDual = document.getElementById('home-act-dual');
-  if (bDual) bDual.onclick = () => { if (typeof toggleDualPane === 'function') toggleDualPane(); else document.getElementById('dual-btn')?.click(); };
-  const bTab = document.getElementById('home-act-tab');
-  if (bTab) bTab.onclick = () => { if (typeof addTab === 'function') addTab(HOME); };
+  const bDual = els.content.querySelector('[data-home-act="dual"]');
+  if (bDual) bDual.onclick = () => { if (typeof toggleDual === 'function') toggleDual(); else document.getElementById('dual-btn')?.click(); };
+  const bTab = els.content.querySelector('[data-home-act="tab"]');
+  if (bTab) bTab.onclick = () => newTab(HOME);
   if (typeof epAppendRecentToHome === 'function') epAppendRecentToHome(els.content);
 }
 
