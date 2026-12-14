@@ -193,7 +193,23 @@ function paletteCommands() {
 function paletteResults(raw) {
   let q = raw.trim();
   let mode = '';
-  if (/^[>@#]/.test(q)) { mode = q[0]; q = q.slice(1).trim(); }
+  if (/^[>@#$]/.test(q)) { mode = q[0]; q = q.slice(1).trim(); }
+  if (mode === '$') {
+    const curDir = tab.path && tab.path !== HOME && !tab.virtual && !tab.trash && !tab.net ? tab.path : '';
+    return q ? [{
+      group: 'Terminal',
+      label: `Exécuter : ${q}`,
+      hint: curDir || 'Dossier personnel',
+      score: 1e6,
+      run: async () => {
+        try {
+          const res = await invoke('run_address_command', { dir: curDir, command: q });
+          if (res?.handled) toast(`Commande lancée : ${res.label}`);
+          else toast(`Commande introuvable : ${q}`, 'error');
+        } catch (e) { toast(cleanError(e), 'error'); }
+      },
+    }] : [];
+  }
   const words = norm(q).split(/\s+/).filter(Boolean);
   const out = [];
   const consider = (item) => {
@@ -242,7 +258,7 @@ function paletteBuild() {
   el.innerHTML = `<div class="palette" role="dialog" aria-label="Palette de commandes">
     <input class="palette-input" placeholder="Tapez une commande, un dossier, un fichier…" spellcheck="false" autocomplete="off">
     <div class="palette-list"></div>
-    <div class="palette-foot"><span>↑↓ choisir · Entrée valider · Maj+Entrée sélectionner · Échap fermer</span><span>&gt; commandes · @ dossiers · # fichiers</span></div></div>`;
+    <div class="palette-foot"><span>↑↓ choisir · Entrée valider · Maj+Entrée sélectionner · Échap fermer</span><span>&gt; commandes · @ dossiers · # fichiers · $ terminal</span></div></div>`;
   document.body.append(el);
   pal.el = el;
   pal.input = el.querySelector('input');

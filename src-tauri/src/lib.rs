@@ -484,11 +484,15 @@ async fn reveal_path(path: String) -> Result<(), String> {
 #[tauri::command]
 async fn open_terminal(path: String) -> Result<(), String> {
     blocking(move || -> Result<(), String> {
-        use std::process::Command;
-        if Command::new("wt").args(["-d", &path]).spawn().is_ok() {
-            return Ok(());
+        #[cfg(windows)]
+        {
+            explorer_plus::open_terminal_kind(&path, "wt")
         }
-        Command::new("powershell").arg("-NoExit").current_dir(&path).spawn().map(|_| ()).map_err(err)
+        #[cfg(not(windows))]
+        {
+            use std::process::Command;
+            Command::new("powershell").arg("-NoExit").current_dir(&path).spawn().map(|_| ()).map_err(err)
+        }
     })
     .await?
 }
@@ -2895,6 +2899,12 @@ async fn open_terminal_kind(path: String, kind: String) -> Result<(), String> {
     blocking(move || explorer_plus::open_terminal_kind(&path, &kind)).await?
 }
 
+#[cfg(windows)]
+#[tauri::command]
+async fn run_address_command(dir: String, command: String) -> Result<explorer_plus::AddressCommandResult, String> {
+    blocking(move || explorer_plus::run_address_command(&dir, &command)).await?
+}
+
 #[tauri::command]
 async fn delete_permanent(paths: Vec<String>) -> Result<usize, String> {
     blocking(move || explorer_plus::delete_permanent(&paths)).await?
@@ -3480,6 +3490,7 @@ pub fn run() {
             run_as_admin,
             print_file,
             open_terminal_kind,
+            run_address_command,
             delete_permanent,
             get_file_attributes,
             set_file_attributes,

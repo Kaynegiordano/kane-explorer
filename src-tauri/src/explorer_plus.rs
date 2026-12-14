@@ -12,6 +12,8 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
 /* ---------------- Attributs & zone de téléchargement ---------------- */
 
@@ -135,9 +137,10 @@ pub fn open_terminal_kind(path: &str, kind: &str) -> Result<(), String> {
             if Command::new("wt").args(["-d", path]).spawn().is_ok() {
                 return Ok(());
             }
-            Command::new("powershell")
+            Command::new("powershell.exe")
                 .args(["-NoExit"])
                 .current_dir(path)
+                .creation_flags(CREATE_NEW_CONSOLE)
                 .spawn()
                 .map(|_| ())
                 .map_err(|e| e.to_string())
@@ -150,9 +153,22 @@ pub fn open_terminal_kind(path: &str, kind: &str) -> Result<(), String> {
         "powershell" => Command::new("powershell.exe")
             .args(["-NoExit"])
             .current_dir(path)
+            .creation_flags(CREATE_NEW_CONSOLE)
             .spawn()
             .map(|_| ())
             .map_err(|e| e.to_string()),
+        "pwsh" => {
+            if Command::new("pwsh.exe")
+                .args(["-NoExit"])
+                .current_dir(path)
+                .creation_flags(CREATE_NEW_CONSOLE)
+                .spawn()
+                .is_ok()
+            {
+                return Ok(());
+            }
+            open_terminal_kind(path, "powershell")
+        }
         "powershell-admin" => {
             let escaped = path.replace('\'', "''");
             let params = format!("-NoExit -Command \"Set-Location -LiteralPath '{escaped}'\"");
@@ -161,6 +177,7 @@ pub fn open_terminal_kind(path: &str, kind: &str) -> Result<(), String> {
         "cmd" => Command::new("cmd.exe")
             .args(["/K"])
             .current_dir(path)
+            .creation_flags(CREATE_NEW_CONSOLE)
             .spawn()
             .map(|_| ())
             .map_err(|e| e.to_string()),
@@ -169,6 +186,449 @@ pub fn open_terminal_kind(path: &str, kind: &str) -> Result<(), String> {
             shell_verb("runas", "cmd.exe", Some(&params), Some(path))
         }
         _ => open_terminal_kind(path, "wt"),
+    }
+}
+
+/* ---------------- Exécution de commandes depuis la barre d'adresse ---------------- */
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddressCommandResult {
+    pub handled: bool,
+    pub label: String,
+}
+
+const CMD_BUILTINS: &[&str] = &[
+    "assoc", "call", "cls", "color", "copy", "date", "del", "dir", "echo", "erase", "for",
+    "ftype", "if", "md", "mkdir", "mklink", "move", "path", "popd", "pushd", "rd", "ren",
+    "rename", "rmdir", "set", "start", "time", "title", "type", "ver", "vol",
+];
+
+/// Lanceurs .cmd/.bat connus qui ouvrent une application graphique et rendent la main :
+/// exécutés sans fenêtre console persistante pour éviter une fenêtre noire inutile.
+const GUI_WRAPPER_STEMS: &[&str] = &[
+    "agy",
+    "antigravity",
+    "clion",
+    "code",
+    "code-insiders",
+    "codium",
+    "cursor",
+    "datagrip",
+    "fleet",
+    "goland",
+    "idea",
+    "phpstorm",
+    "pycharm",
+    "rider",
+    "subl",
+    "webstorm",
+    "windsurf",
+    "zed",
+];
+
+fn split_command_head(input: &str) -> (&str, &str) {
+    let s = input.trim();
+    if let Some(after_open) = s.strip_prefix('"') {
+        if let Some(end) = after_open.find('"') {
+            return (&after_open[..end], after_open[end + 1..].trim());
+        }
+        return (s, "");
+    }
+    match s.find(char::is_whitespace) {
+        Some(idx) => (&s[..idx], s[idx..].trim()),
+        None => (s, ""),
+    }
+}
+
+fn has_shell_operators(input: &str) -> bool {
+    let mut in_quotes = false;
+    for ch in input.chars() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if !in_quotes && matches!(ch, '&' | '|' | '>' | '<') {
+            return true;
+        }
+    }
+    false
+}
+
+fn looks_like_uri_scheme(input: &str) -> bool {
+    let Some((scheme, rest)) = input.split_once(':') else {
+        return false;
+    };
+    if scheme.len() < 2 || rest.is_empty() {
+        return false;
+    }
+    let mut chars = scheme.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+fn expand_env_vars(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let Some(rel_end) = s[i + 1..].find('%') {
+                let end = i + 1 + rel_end;
+                let key = &s[i + 1..end];
+                if !key.is_empty() {
+                    if let Ok(val) = std::env::var(key) {
+                        out.push_str(&val);
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Lit le sous-système PE d'un exécutable Windows : 2 = GUI, 3 = CUI (console).
+fn pe_subsystem(path: &Path) -> Option<u16> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = File::open(path).ok()?;
+    let mut dos = [0u8; 64];
+    f.read_exact(&mut dos).ok()?;
+    if &dos[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_offset = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]) as u64;
+    f.seek(SeekFrom::Start(pe_offset)).ok()?;
+    let mut pe = [0u8; 96];
+    f.read_exact(&mut pe).ok()?;
+    if &pe[0..4] != b"PE\0\0" {
+        return None;
+    }
+    let magic = u16::from_le_bytes([pe[24], pe[25]]);
+    if magic != 0x010b && magic != 0x020b {
+        return None;
+    }
+    Some(u16::from_le_bytes([pe[92], pe[93]]))
+}
+
+fn pathext_list() -> Vec<String> {
+    let raw = std::env::var("PATHEXT")
+        .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC".into());
+    let mut exts: Vec<String> = raw
+        .split(';')
+        .map(|e| e.trim().to_ascii_lowercase())
+        .filter(|e| e.starts_with('.'))
+        .collect();
+    for needed in [".exe", ".cmd", ".bat", ".com", ".ps1", ".msc"] {
+        if !exts.iter().any(|e| e == needed) {
+            exts.push(needed.into());
+        }
+    }
+    exts
+}
+
+fn has_runnable_extension(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        Path::new(&lower).extension().and_then(|e| e.to_str()),
+        Some("exe" | "com" | "bat" | "cmd" | "ps1" | "msc" | "cpl" | "lnk" | "vbs" | "msi" | "wsf")
+    )
+}
+
+#[cfg(windows)]
+fn lookup_app_path(prog: &str) -> Option<PathBuf> {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    };
+
+    let candidates: Vec<String> = if prog.contains('.') {
+        vec![prog.to_string()]
+    } else {
+        vec![format!("{prog}.exe"), prog.to_string()]
+    };
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        for cand in &candidates {
+            let subkey = format!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{cand}");
+            let mut buf = [0u16; 1024];
+            let mut len = (buf.len() * 2) as u32;
+            let ok = unsafe {
+                RegGetValueW(
+                    root,
+                    &HSTRING::from(&subkey),
+                    PCWSTR::null(),
+                    RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+                    None,
+                    Some(buf.as_mut_ptr() as *mut _),
+                    Some(&mut len),
+                )
+                .is_ok()
+            };
+            if ok && len >= 2 {
+                let n = (len as usize / 2).saturating_sub(1);
+                let val = String::from_utf16_lossy(&buf[..n]);
+                let cleaned = expand_env_vars(val.trim().trim_matches('"'));
+                let pb = PathBuf::from(&cleaned);
+                if pb.is_file() {
+                    return Some(pb);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ResolvedCommand {
+    File(PathBuf),
+    CmdBuiltin,
+}
+
+#[cfg(windows)]
+fn resolve_command_target(prog: &str, work_dir: &Path) -> Option<ResolvedCommand> {
+    let expanded = expand_env_vars(prog);
+    let exts = pathext_list();
+    let has_ext = has_runnable_extension(&expanded);
+
+    // 1. Chemin explicite (absolu ou relatif, ex. .\script.bat, C:\...\git.exe)
+    if expanded.contains('\\') || expanded.contains('/') {
+        let base = if Path::new(&expanded).is_absolute() {
+            PathBuf::from(&expanded)
+        } else {
+            work_dir.join(&expanded)
+        };
+        if has_ext && base.is_file() {
+            return Some(ResolvedCommand::File(base));
+        }
+        for ext in &exts {
+            let cand = PathBuf::from(format!("{}{ext}", base.to_string_lossy()));
+            if cand.is_file() {
+                return Some(ResolvedCommand::File(cand));
+            }
+        }
+        if base.is_file() {
+            return Some(ResolvedCommand::File(base));
+        }
+        return None;
+    }
+
+    // 2. Dossier courant puis PATH (avec PATHEXT pour éviter de capturer un script POSIX sans extension comme `npm`)
+    let mut dirs_to_search: Vec<PathBuf> = vec![work_dir.to_path_buf()];
+    if let Some(path_var) = std::env::var_os("PATH") {
+        dirs_to_search.extend(std::env::split_paths(&path_var));
+    }
+    for dir in dirs_to_search {
+        if has_ext {
+            let exact = dir.join(&expanded);
+            if exact.is_file() {
+                return Some(ResolvedCommand::File(exact));
+            }
+        }
+        for ext in &exts {
+            let cand = dir.join(format!("{expanded}{ext}"));
+            if cand.is_file() {
+                return Some(ResolvedCommand::File(cand));
+            }
+        }
+    }
+
+    // 3. Registre Windows App Paths (chrome, msedge, winword, excel, etc.)
+    if let Some(app) = lookup_app_path(&expanded) {
+        return Some(ResolvedCommand::File(app));
+    }
+
+    // 4. Commandes internes de cmd.exe (dir, mkdir, echo, copy, del, start, etc.)
+    let lower = expanded.to_ascii_lowercase();
+    if CMD_BUILTINS.contains(&lower.as_str()) {
+        return Some(ResolvedCommand::CmdBuiltin);
+    }
+
+    None
+}
+
+#[cfg(windows)]
+fn spawn_cmd_keep(work_dir: &Path, raw: &str) -> Result<(), String> {
+    Command::new("cmd.exe")
+        .raw_arg(format!("/S /K \"{raw}\""))
+        .current_dir(work_dir)
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Impossible d’exécuter la commande : {e}"))
+}
+
+#[cfg(windows)]
+fn spawn_cmd_hidden(work_dir: &Path, raw: &str) -> Result<(), String> {
+    Command::new("cmd.exe")
+        .raw_arg(format!("/S /C \"{raw}\""))
+        .current_dir(work_dir)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Impossible d’exécuter la commande : {e}"))
+}
+
+#[cfg(windows)]
+fn short_command_label(raw: &str) -> String {
+    let clean: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.chars().count() <= 64 {
+        clean
+    } else {
+        let head: String = clean.chars().take(61).collect();
+        format!("{head}…")
+    }
+}
+
+/// Exécute une commande tapée dans la barre d'adresse (comme dans l'Explorateur Windows) :
+/// - Programmes CLI (`git clone ...`, `npm install`, `python ...`, `cargo ...`, commandes CMD) → terminal ouvert dans le dossier courant (reste ouvert pour voir la sortie).
+/// - Applications GUI (`notepad`, `calc`, `explorer .`, `code .`, `chrome`, `.msc`) → lancées directement sans console parasite.
+/// - Protocoles URI (`ms-settings:...`, `shell:...`) → ouverts par le shell Windows.
+#[cfg(windows)]
+pub fn run_address_command(dir: &str, raw_command: &str) -> Result<AddressCommandResult, String> {
+    let trimmed = raw_command.trim();
+    if trimmed.is_empty() {
+        return Ok(AddressCommandResult { handled: false, label: String::new() });
+    }
+
+    let work_dir = if !dir.is_empty() && Path::new(dir).is_dir() {
+        PathBuf::from(dir)
+    } else {
+        dirs::home_dir().unwrap_or_else(|| PathBuf::from("C:\\"))
+    };
+    let work_dir_str = work_dir.to_string_lossy().into_owned();
+    let (prog, rest) = split_command_head(trimmed);
+    let prog_lower = prog.to_ascii_lowercase();
+    let has_ops = has_shell_operators(trimmed);
+    let label = short_command_label(trimmed);
+
+    // 1. Protocole URI Windows (ms-settings:..., shell:..., vscode:..., mailto:...)
+    if rest.is_empty() && !has_ops && looks_like_uri_scheme(trimmed) {
+        shell_verb("open", trimmed, None, Some(&work_dir_str))?;
+        return Ok(AddressCommandResult { handled: true, label });
+    }
+
+    // 2. Terminaux ouverts directement sans arguments
+    if rest.is_empty() && !has_ops {
+        match prog_lower.as_str() {
+            "cmd" | "cmd.exe" => {
+                open_terminal_kind(&work_dir_str, "cmd")?;
+                return Ok(AddressCommandResult { handled: true, label });
+            }
+            "powershell" | "powershell.exe" => {
+                open_terminal_kind(&work_dir_str, "powershell")?;
+                return Ok(AddressCommandResult { handled: true, label });
+            }
+            "pwsh" | "pwsh.exe" => {
+                open_terminal_kind(&work_dir_str, "pwsh")?;
+                return Ok(AddressCommandResult { handled: true, label });
+            }
+            "wt" | "wt.exe" => {
+                open_terminal_kind(&work_dir_str, "wt")?;
+                return Ok(AddressCommandResult { handled: true, label });
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Résolution de la commande (PATH, PATHEXT, dossier courant, App Paths, commandes CMD)
+    let Some(resolved) = resolve_command_target(prog, &work_dir) else {
+        return Ok(AddressCommandResult { handled: false, label: String::new() });
+    };
+
+    // 4. Ligne composée (pipes, redirections, &&, ||) → toujours dans un terminal visible
+    if has_ops {
+        spawn_cmd_keep(&work_dir, trimmed)?;
+        return Ok(AddressCommandResult { handled: true, label });
+    }
+
+    match resolved {
+        ResolvedCommand::CmdBuiltin => {
+            if prog_lower == "start" {
+                spawn_cmd_hidden(&work_dir, trimmed)?;
+            } else {
+                spawn_cmd_keep(&work_dir, trimmed)?;
+            }
+            Ok(AddressCommandResult { handled: true, label })
+        }
+        ResolvedCommand::File(path) => {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let path_str = path.to_string_lossy().into_owned();
+            let rest_opt = (!rest.is_empty()).then_some(rest);
+
+            match ext.as_str() {
+                "exe" => {
+                    if stem == "cmd" {
+                        Command::new(&path)
+                            .raw_arg(rest)
+                            .current_dir(&work_dir)
+                            .creation_flags(CREATE_NEW_CONSOLE)
+                            .spawn()
+                            .map_err(|e| format!("Impossible d’exécuter cmd : {e}"))?;
+                    } else if stem == "powershell" || stem == "pwsh" {
+                        let lower_rest = rest.to_ascii_lowercase();
+                        let args = if lower_rest.contains("-noexit") || lower_rest.contains("-noninteractive") {
+                            rest.to_string()
+                        } else {
+                            format!("-NoExit {rest}")
+                        };
+                        Command::new(&path)
+                            .raw_arg(args)
+                            .current_dir(&work_dir)
+                            .creation_flags(CREATE_NEW_CONSOLE)
+                            .spawn()
+                            .map_err(|e| format!("Impossible d’exécuter PowerShell : {e}"))?;
+                    } else if stem == "wt" || pe_subsystem(&path) == Some(2) {
+                        shell_verb("open", &path_str, rest_opt, Some(&work_dir_str))?;
+                    } else {
+                        spawn_cmd_keep(&work_dir, trimmed)?;
+                    }
+                }
+                "cmd" | "bat" => {
+                    if GUI_WRAPPER_STEMS.contains(&stem.as_str()) {
+                        spawn_cmd_hidden(&work_dir, trimmed)?;
+                    } else {
+                        spawn_cmd_keep(&work_dir, trimmed)?;
+                    }
+                }
+                "com" => {
+                    spawn_cmd_keep(&work_dir, trimmed)?;
+                }
+                "ps1" => {
+                    let arg = if rest.is_empty() {
+                        format!("-NoExit -ExecutionPolicy Bypass -File \"{path_str}\"")
+                    } else {
+                        format!("-NoExit -ExecutionPolicy Bypass -File \"{path_str}\" {rest}")
+                    };
+                    Command::new("powershell.exe")
+                        .raw_arg(arg)
+                        .current_dir(&work_dir)
+                        .creation_flags(CREATE_NEW_CONSOLE)
+                        .spawn()
+                        .map_err(|e| format!("Impossible d’exécuter le script PowerShell : {e}"))?;
+                }
+                _ => {
+                    shell_verb("open", &path_str, rest_opt, Some(&work_dir_str))?;
+                }
+            }
+            Ok(AddressCommandResult { handled: true, label })
+        }
     }
 }
 
@@ -626,5 +1086,54 @@ mod tests {
         let n = delete_permanent(&[base.to_string_lossy().into_owned()]).unwrap();
         assert_eq!(n, 1);
         assert!(!base.exists());
+    }
+
+    #[test]
+    fn address_command_parsing_and_resolution() {
+        assert_eq!(
+            split_command_head("git clone https://github.com/a/b.git"),
+            ("git", "clone https://github.com/a/b.git")
+        );
+        assert_eq!(
+            split_command_head("\"C:\\Program Files\\Git\\cmd\\git.exe\" status --short"),
+            ("C:\\Program Files\\Git\\cmd\\git.exe", "status --short")
+        );
+        assert!(has_shell_operators("git status && echo ok"));
+        assert!(!has_shell_operators("echo \"a & b | c\""));
+        assert!(looks_like_uri_scheme("ms-settings:display"));
+        assert!(looks_like_uri_scheme("shell:startup"));
+        assert!(!looks_like_uri_scheme("C:\\Windows"));
+        assert!(!looks_like_uri_scheme("git clone https://example.com"));
+
+        #[cfg(windows)]
+        {
+            let notepad = Path::new(r"C:\Windows\System32\notepad.exe");
+            let cmd_exe = Path::new(r"C:\Windows\System32\cmd.exe");
+            if notepad.is_file() {
+                assert_eq!(pe_subsystem(notepad), Some(2));
+            }
+            if cmd_exe.is_file() {
+                assert_eq!(pe_subsystem(cmd_exe), Some(3));
+            }
+            let tmp = std::env::temp_dir();
+            assert!(matches!(resolve_command_target("cmd", &tmp), Some(ResolvedCommand::File(_))));
+            assert!(matches!(resolve_command_target("dir", &tmp), Some(ResolvedCommand::CmdBuiltin)));
+            assert!(resolve_command_target("commande_inexistante_xyz_987", &tmp).is_none());
+
+            // Vérifie que cmd.exe /S /C préserve les guillemets internes et les espaces
+            let probe = tmp.join(format!("kane_cmd_probe_{}.txt", std::process::id()));
+            let _ = fs::remove_file(&probe);
+            let raw = format!("echo \"hello world\" > \"{}\"", probe.display());
+            let status = Command::new("cmd.exe")
+                .raw_arg(format!("/S /C \"{raw}\""))
+                .current_dir(&tmp)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let content = fs::read_to_string(&probe).unwrap();
+            assert!(content.contains("\"hello world\""));
+            let _ = fs::remove_file(&probe);
+        }
     }
 }

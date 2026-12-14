@@ -1782,6 +1782,39 @@ let addrSuggestItems = [];
 let addrSuggestIdx = -1;
 let addrSuggestTimer = 0;
 let addrSuggestSeq = 0;
+const addrHistory = [];
+let addrHistoryIdx = -1;
+let addrHistoryDraft = '';
+
+function pushAddrHistory(entry) {
+  const v = (entry || '').trim();
+  if (!v) return;
+  const i = addrHistory.indexOf(v);
+  if (i >= 0) addrHistory.splice(i, 1);
+  addrHistory.unshift(v);
+  if (addrHistory.length > 30) addrHistory.length = 30;
+}
+
+function looksLikePath(s) {
+  return /^([A-Za-z]:([\\/]|$)|\\\\|%[^%\\]+%|~([\\/]|$)|\.{1,2}([\\/]|$))/.test(s) || s.includes('\\');
+}
+
+function hasShellOps(s) {
+  let q = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '"') q = !q;
+    else if (!q && (ch === '&' || ch === '|' || ch === '>' || ch === '<')) return true;
+  }
+  return false;
+}
+
+function isExplicitLocalScript(s) {
+  const head = s.startsWith('"')
+    ? (s.indexOf('"', 1) > 0 ? s.slice(1, s.indexOf('"', 1)) : s)
+    : s.split(/\s+/)[0];
+  return /^\.[\\/]/.test(head) && /\.(exe|bat|cmd|ps1|com|vbs|msi)$/i.test(head);
+}
 
 function hideAddrSuggest() {
   clearTimeout(addrSuggestTimer);
@@ -1824,9 +1857,13 @@ function renderAddrSuggest() {
 }
 
 async function updateAddrSuggest() {
-  const raw = els.addressInput.value.replace(/\//g, '\\');
+  const val = els.addressInput.value.trimStart();
+  if (!val || /^shell:/i.test(val) || /^(https?:\/\/|www\.)/i.test(val) || hasShellOps(val)) { hideAddrSuggest(); return; }
+  // Ne pas proposer des sous-dossiers pendant la saisie d'une commande (ex. « git clone https://... »)
+  if (!looksLikePath(val) && /\s/.test(val)) { hideAddrSuggest(); return; }
+  const raw = val.replace(/\//g, '\\');
   const slash = raw.lastIndexOf('\\');
-  if (slash < 0 || raw.startsWith('shell:')) { hideAddrSuggest(); return; }
+  if (slash < 0) { hideAddrSuggest(); return; }
   const parentRaw = raw.slice(0, slash + 1);
   const prefix = raw.slice(slash + 1).toLowerCase();
   const seq = ++addrSuggestSeq;
@@ -1846,6 +1883,8 @@ async function updateAddrSuggest() {
 }
 
 function editAddress() {
+  addrHistoryIdx = -1;
+  addrHistoryDraft = '';
   els.crumbs.hidden = true;
   els.addressInput.hidden = false;
   els.addressInput.value = tab.path === HOME ? '' : tab.path;
@@ -1914,29 +1953,29 @@ els.addressInput.addEventListener('keydown', async (ev) => {
       }
       return;
     }
+  } else if (addrHistory.length && (ev.key === 'ArrowUp' || ev.key === 'ArrowDown')) {
+    ev.preventDefault();
+    if (ev.key === 'ArrowUp') {
+      if (addrHistoryIdx < 0) addrHistoryDraft = els.addressInput.value;
+      addrHistoryIdx = Math.min(addrHistoryIdx + 1, addrHistory.length - 1);
+      els.addressInput.value = addrHistory[addrHistoryIdx];
+    } else if (addrHistoryIdx >= 0) {
+      addrHistoryIdx--;
+      els.addressInput.value = addrHistoryIdx < 0 ? addrHistoryDraft : addrHistory[addrHistoryIdx];
+    }
+    els.addressInput.setSelectionRange(els.addressInput.value.length, els.addressInput.value.length);
+    return;
   }
   if (ev.key !== 'Enter') return;
-  const typed = els.addressInput.value.trim().replace(/^"|"$/g, '');
+  const rawTyped = els.addressInput.value.trim();
   closeAddress();
-  // Commandes rapides de l'Explorateur Windows : cmd, powershell, wt dans le dossier courant
+  if (!rawTyped) { els.content.focus(); return; }
+  pushAddrHistory(rawTyped);
+  // N'enlever les guillemets externes que pour un chemin unique copié entre guillemets (ex. "C:\Mes Docs\a.txt")
+  const typed = /^"[^"]+"$/.test(rawTyped) ? rawTyped.slice(1, -1) : rawTyped;
   const cmdKey = typed.toLowerCase();
-  const curDir = tab.path && tab.path !== HOME && !tab.virtual && !tab.trash && !tab.net ? tab.path : 'C:\\';
-  if (cmdKey === 'cmd' || cmdKey === 'cmd.exe') {
-    invoke('open_terminal_kind', { path: curDir, kind: 'cmd' }).catch((e) => toast(cleanError(e), 'error'));
-    els.content.focus();
-    return;
-  }
-  if (cmdKey === 'powershell' || cmdKey === 'powershell.exe' || cmdKey === 'pwsh') {
-    invoke('open_terminal_kind', { path: curDir, kind: 'powershell' }).catch((e) => toast(cleanError(e), 'error'));
-    els.content.focus();
-    return;
-  }
-  if (cmdKey === 'wt' || cmdKey === 'wt.exe') {
-    invoke('open_terminal_kind', { path: curDir, kind: 'wt' }).catch((e) => toast(cleanError(e), 'error'));
-    els.content.focus();
-    return;
-  }
-  // Raccourcis Windows « shell:... » (ex. shell:startup, shell:appdata, shell:sendto, shell:recent…)
+  const curDir = tab.path && tab.path !== HOME && !tab.virtual && !tab.trash && !tab.net ? tab.path : '';
+  // Raccourcis Windows « shell:... » connus : navigation directe dans Kane Explorer
   if (cmdKey.startsWith('shell:')) {
     const alias = cmdKey.slice(6).trim();
     const mapped = SHELL_FOLDERS[alias];
@@ -1949,14 +1988,49 @@ els.addressInput.addEventListener('keydown', async (ev) => {
     }
   }
   // Adresse web : ouverte dans le navigateur, comme dans l'Explorateur
-  if (/^(https?:\/\/|www\.)/i.test(typed)) { winCall('open_path', { path: /^www\./i.test(typed) ? 'https://' + typed : typed }); return; }
-  const p = await resolveAddress(typed);
-  // Chemin d'un fichier (collé depuis un message, un journal…) : son dossier s'ouvre, le fichier sélectionné
-  const st = p ? (await invoke('path_states', { paths: [p] }).catch(() => [2]))[0] : 2;
-  if (st === 1) {
-    await navigate(parentOf(p) || HOME, { select: p });
-    if (isBrowsableArchive({ is_dir: false, ext: extOf(p) })) openArchiveExternal(p); // archive tapée : ouverte dans 7-Zip…
-  } else await navigate(p || HOME);
+  if (/^(https?:\/\/|www\.)/i.test(typed)) {
+    winCall('open_path', { path: /^www\./i.test(typed) ? 'https://' + typed : typed });
+    els.content.focus();
+    return;
+  }
+  // Chemin existant sur disque (dossier ou fichier), sauf commande composée ou exécution explicite .\script.bat
+  const shellOp = hasShellOps(rawTyped);
+  const localScript = isExplicitLocalScript(rawTyped);
+  let p = '';
+  if (!shellOp && !localScript) {
+    p = await resolveAddress(typed);
+    const st = p ? (await invoke('path_states', { paths: [p] }).catch(() => [2]))[0] : 2;
+    if (st === 0) {
+      await navigate(p);
+      els.content.focus();
+      return;
+    }
+    if (st === 1) {
+      await navigate(parentOf(p) || HOME, { select: p });
+      if (isBrowsableArchive({ is_dir: false, ext: extOf(p) })) openArchiveExternal(p);
+      els.content.focus();
+      return;
+    }
+  }
+  // Commande Windows / CLI / application / protocole dans le dossier courant (git clone, npm, python, code ., notepad, cmd…)
+  try {
+    const res = await invoke('run_address_command', { dir: curDir, command: rawTyped });
+    if (res && res.handled) {
+      toast(`Commande lancée : ${res.label}`);
+      els.content.focus();
+      return;
+    }
+  } catch (e) {
+    toast(cleanError(e), 'error');
+    els.content.focus();
+    return;
+  }
+  // Ni chemin existant ni commande reconnue : erreur de navigation pour un chemin, ou toast clair pour une commande
+  if (looksLikePath(typed)) {
+    await navigate(p || (await resolveAddress(typed)) || HOME);
+  } else {
+    toast(`Commande ou dossier introuvable : ${typed}`, 'error');
+  }
   els.content.focus();
 });
 
