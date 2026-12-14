@@ -892,8 +892,27 @@ async function epAppendRecentToHome(containerEl) {
     btnNew.addEventListener('contextmenu', openNewDrop);
   }
 
-  // Bouton « Affichage ▾ » intuitif à côté du sélecteur Liste/Grille
+  // Boutons « Trier ▾ » et « Affichage ▾ » façon barre de commandes Windows 11
   const seg = document.querySelector('.actionbar .segmented');
+  if (seg && !document.getElementById('ep-sort-menu')) {
+    const sbtn = document.createElement('button');
+    sbtn.id = 'ep-sort-menu';
+    sbtn.className = 'act ep-tb-view';
+    sbtn.title = 'Trier et regrouper les éléments';
+    sbtn.textContent = 'Trier ▾';
+    seg.insertAdjacentElement('beforebegin', sbtn);
+    sbtn.addEventListener('click', () => {
+      if (!tab || tab.path === HOME) return;
+      const r = sbtn.getBoundingClientRect();
+      const items = [
+        ...(typeof sortMenu === 'function' ? sortMenu() : []),
+        ...(typeof groupMenu === 'function'
+          ? ['-', { label: 'Regrouper par', kbd: '›', run: () => showMenu(r.right - 220, r.bottom + 4, groupMenu()) }]
+          : []),
+      ];
+      if (items.length) showMenu(r.right - 220, r.bottom + 4, items);
+    });
+  }
   if (seg && !document.getElementById('ep-view-menu')) {
     const vbtn = document.createElement('button');
     vbtn.id = 'ep-view-menu';
@@ -968,13 +987,21 @@ async function epAppendRecentToHome(containerEl) {
     if (typeof paintSelection === 'function') paintSelection();
   }, true);
 
-  // Synchroniser l'état désactivé de la flèche Nouveau ▾ avec #act-newfolder
+  // Synchroniser l'état désactivé de la flèche Nouveau ▾ et de Trier ▾
   const newCaret = document.getElementById('ep-new-caret');
-  if (btnNew && newCaret) {
-    const syncCaret = () => { newCaret.disabled = !!btnNew.disabled; };
-    new MutationObserver(syncCaret).observe(btnNew, { attributes: true, attributeFilter: ['disabled'] });
-    syncCaret();
+  const sortBtn = document.getElementById('ep-sort-menu');
+  const syncToolbar = () => {
+    if (newCaret && btnNew) newCaret.disabled = !!btnNew.disabled;
+    if (sortBtn) sortBtn.disabled = !tab || tab.path === HOME;
+  };
+  if (btnNew && (newCaret || sortBtn)) {
+    new MutationObserver(syncToolbar).observe(btnNew, { attributes: true, attributeFilter: ['disabled'] });
   }
+  const crumbsForSync = document.getElementById('crumbs');
+  if (crumbsForSync && sortBtn) {
+    new MutationObserver(syncToolbar).observe(crumbsForSync, { childList: true });
+  }
+  syncToolbar();
 
   // Enrichir le menu contextuel d'élément
   if (typeof featureItemMenu === 'function') {
@@ -1016,6 +1043,29 @@ async function epAppendRecentToHome(containerEl) {
             run: () => invoke('print_file', { path: one.path }).catch((err) => toast(cleanError(err), 'error')),
           });
         }
+      }
+      const EP_ROT_EXT = new Set(['jpg', 'jpeg', 'png', 'webp', 'bmp']);
+      const rotateBatch = async (list, op, label) => {
+        if (typeof releaseHandles === 'function') releaseHandles();
+        let ok = 0;
+        let lastErr = '';
+        for (const item of list) {
+          try {
+            await invoke('quick_transform_image', { path: item.path, op, overwrite: true });
+            ok++;
+          } catch (err) { lastErr = cleanError(err); }
+        }
+        if (ok) {
+          if (typeof previewKey !== 'undefined') previewKey = '';
+          toast(ok > 1 ? `${ok} images pivotées (${label})` : `Image pivotée (${label})`);
+          await refresh(true);
+        } else if (lastErr) {
+          toast(lastErr, 'error');
+        }
+      };
+      if (sel.length && sel.every((x) => !x.is_dir && EP_ROT_EXT.has((x.ext || '').toLowerCase()))) {
+        extra.push({ label: 'Pivoter à droite (90°)', run: () => rotateBatch(sel, 'rot90', '90° droite') });
+        extra.push({ label: 'Pivoter à gauche (90°)', run: () => rotateBatch(sel, 'rot270', '90° gauche') });
       }
       if (sel.length > 1 && sel.every((x) => !x.is_dir && (x.ext || '').toLowerCase() === 'pdf')) {
         extra.push({

@@ -8,8 +8,8 @@ use windows::Win32::System::Com::IDataObject;
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
-use windows::Win32::System::Ole::{CF_HDROP, DROPEFFECT};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
+use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, DROPEFFECT};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -315,6 +315,75 @@ pub fn clipboard_clear(hwnd: HWND) -> Result<()> {
         OpenClipboard(Some(hwnd))?;
         let _ = EmptyClipboard();
         CloseClipboard()
+    }
+}
+
+/// Préfixe un bloc DIB/DIBV5 par un en-tête de fichier BMP (14 octets) pour le décodage par la crate `image`.
+pub fn dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
+    if dib.len() < 40 {
+        return None;
+    }
+    let bi_size = u32::from_le_bytes(dib[0..4].try_into().ok()?);
+    if (bi_size as usize) > dib.len() || bi_size < 40 {
+        return None;
+    }
+    let bit_count = u16::from_le_bytes(dib[14..16].try_into().ok()?);
+    let compression = u32::from_le_bytes(dib[16..20].try_into().ok()?);
+    let clr_used = u32::from_le_bytes(dib[32..36].try_into().ok()?);
+    let extra = if clr_used > 0 {
+        clr_used.saturating_mul(4)
+    } else if bit_count <= 8 && bit_count > 0 {
+        (1u32 << bit_count).saturating_mul(4)
+    } else if bi_size == 40 && compression == 3 {
+        12 // BI_BITFIELDS : 3 masques DWORD
+    } else {
+        0
+    };
+    let off_bits = 14u32.checked_add(bi_size)?.checked_add(extra)?;
+    let file_size = 14u32.checked_add(dib.len() as u32)?;
+    let mut bmp = Vec::with_capacity(file_size as usize);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&file_size.to_le_bytes());
+    bmp.extend_from_slice(&[0u8; 4]);
+    bmp.extend_from_slice(&off_bits.to_le_bytes());
+    bmp.extend_from_slice(dib);
+    Some(bmp)
+}
+
+/// Lit une image présente dans le presse-papiers Windows (format « PNG », ou CF_DIBV5 / CF_DIB).
+/// Renvoie `Ok(Some((bytes, is_png)))` si une image est présente, `Ok(None)` sinon.
+pub fn clipboard_get_image(hwnd: HWND) -> Result<Option<(Vec<u8>, bool)>> {
+    unsafe {
+        OpenClipboard(Some(hwnd))?;
+        let read_raw = |fmt: u32| -> Option<Vec<u8>> {
+            let h = GetClipboardData(fmt).ok()?;
+            let g = HGLOBAL(h.0);
+            let sz = GlobalSize(g);
+            if sz == 0 {
+                return None;
+            }
+            let p = GlobalLock(g) as *const u8;
+            if p.is_null() {
+                return None;
+            }
+            let data = std::slice::from_raw_parts(p, sz).to_vec();
+            let _ = GlobalUnlock(g);
+            Some(data)
+        };
+        let png_fmt = RegisterClipboardFormatW(w!("PNG"));
+        let res = if let Some(png) = read_raw(png_fmt) {
+            if png.starts_with(b"\x89PNG\r\n\x1a\n") {
+                Some((png, true))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+        .or_else(|| read_raw(CF_DIBV5.0 as u32).map(|d| (d, false)))
+        .or_else(|| read_raw(CF_DIB.0 as u32).map(|d| (d, false)));
+        let _ = CloseClipboard();
+        Ok(res)
     }
 }
 

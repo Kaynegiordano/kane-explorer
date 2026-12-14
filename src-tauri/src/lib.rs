@@ -1793,6 +1793,36 @@ async fn clipboard_clear(window: WebviewWindow) -> Result<(), String> {
     on_main(&window, win::clipboard_clear).await?.map_err(err)
 }
 
+/// Colle une image du presse-papiers Windows dans `dir` sous forme de fichier PNG (ex. après Win+Maj+S).
+#[cfg(windows)]
+#[tauri::command]
+async fn clipboard_paste_image(window: WebviewWindow, dir: String, name: Option<String>) -> Result<Option<String>, String> {
+    let raw = on_main(&window, win::clipboard_get_image).await?.map_err(err)?;
+    let Some((bytes, is_png)) = raw else {
+        return Ok(None);
+    };
+    let out = blocking(move || -> Result<String, String> {
+        let png_bytes = if is_png {
+            bytes
+        } else {
+            let bmp = win::dib_to_bmp(&bytes).ok_or("Image du presse-papiers invalide")?;
+            let img = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp)
+                .map_err(|e| format!("Impossible de décoder l’image du presse-papiers : {e}"))?;
+            fileops::encode(&img, "png", 95)?
+        };
+        let base = name
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && !s.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']))
+            .unwrap_or("Capture.png");
+        let dst = unique_path(Path::new(&dir), base, false);
+        fs::write(&dst, png_bytes).map_err(|e| e.to_string())?;
+        Ok(dst.to_string_lossy().into_owned())
+    })
+    .await??;
+    Ok(Some(out))
+}
+
 /* ---------- Fonctions créatives (voir extras.rs) ---------- */
 
 /// Exécute un travail lourd hors du fil principal.
@@ -3432,6 +3462,7 @@ pub fn run() {
             clipboard_set,
             clipboard_get,
             clipboard_clear,
+            clipboard_paste_image,
             start_drag,
             drop_guard,
             drop_staged,
@@ -3523,5 +3554,21 @@ mod paste_tests {
         plan_paste(&src, &dest, Act::Skip, &mut reserved, &mut ops, &mut merged, &mut replaced);
         assert!(ops.is_empty() && merged.len() == 1);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dib_vers_bmp_valide() {
+        let mut img = image::RgbaImage::new(2, 2);
+        img.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+        let mut full_bmp = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut full_bmp), image::ImageFormat::Bmp)
+            .unwrap();
+        let dib = &full_bmp[14..];
+        let rebuilt = win::dib_to_bmp(dib).expect("en-tête BMP reconstruit");
+        let decoded = image::load_from_memory_with_format(&rebuilt, image::ImageFormat::Bmp).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (2, 2));
+        assert!(win::dib_to_bmp(&[0u8; 10]).is_none());
     }
 }

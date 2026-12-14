@@ -559,6 +559,48 @@ els.tabs.addEventListener('click', (ev) => {
   if (c) closeTab(tabs.find((x) => x.id === +c.dataset.close));
 });
 els.tabs.addEventListener('dblclick', (ev) => { if (!ev.target.closest('.tab')) newTab(); });
+els.tabs.addEventListener('contextmenu', (ev) => {
+  const el = ev.target.closest('.tab');
+  if (!el) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  const t = tabs.find((x) => x.id === +el.dataset.id);
+  if (!t) return;
+  const idx = tabs.indexOf(t);
+  showMenu(ev.clientX, ev.clientY, [
+    { label: 'Dupliquer l’onglet', run: () => newTab(t.path, { activate: true }) },
+    { label: 'Ouvrir dans une nouvelle fenêtre', run: () => winCall('new_window', { path: t.path === HOME ? '::home' : t.path }) },
+    '-',
+    { label: 'Fermer l’onglet', kbd: 'Ctrl+W', run: () => closeTab(t) },
+    {
+      label: 'Fermer les autres onglets',
+      disabled: tabs.length <= 1,
+      run: () => {
+        const others = tabs.filter((x) => x !== t);
+        others.forEach((x) => {
+          if (x.path && x.path !== HOME) { closedTabs.push(x.path); if (closedTabs.length > 20) closedTabs.shift(); }
+        });
+        tabs.splice(0, tabs.length, t);
+        if (tab !== t) { tab = null; switchTab(t); }
+        else { renderTabs(); saveTabs(); }
+      },
+    },
+    {
+      label: 'Fermer les onglets à droite',
+      disabled: idx >= tabs.length - 1,
+      run: () => {
+        const right = tabs.splice(idx + 1);
+        right.forEach((x) => {
+          if (x.path && x.path !== HOME) { closedTabs.push(x.path); if (closedTabs.length > 20) closedTabs.shift(); }
+        });
+        if (!tabs.includes(tab)) { tab = null; switchTab(t); }
+        else { renderTabs(); saveTabs(); }
+      },
+    },
+    '-',
+    { label: 'Rouvrir l’onglet fermé', kbd: 'Ctrl+Maj+T', disabled: !closedTabs.length, run: reopenClosedTab },
+  ]);
+});
 els.newTab.onclick = () => newTab();
 
 /* ---------------- Barre de titre maison ---------------- */
@@ -836,6 +878,7 @@ function renderWindow(force) {
 
 let scrollRaf = 0;
 els.content.addEventListener('scroll', () => {
+  cancelSlowRename();
   if (!scrollRaf) scrollRaf = requestAnimationFrame(() => { scrollRaf = 0; renderWindow(false); });
 }, { passive: true });
 
@@ -1192,7 +1235,26 @@ async function doPaste() {
   let clip;
   try { clip = await invoke('clipboard_get'); }
   catch (e) { toast(cleanError(e), 'error'); return; }
-  if (!clip.paths.length) { toast('Le presse-papiers ne contient aucun fichier'); return; }
+  if (!clip.paths.length) {
+    // Aucun fichier : tenter de coller une image du presse-papiers (ex. capture d'écran Win+Maj+S)
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
+    try {
+      const pastedImg = await invoke('clipboard_paste_image', { dir: tab.path, name: `Capture ${stamp}.png` });
+      if (pastedImg) {
+        tab.selected = new Set([pastedImg]);
+        toast(`Image collée : ${basename(pastedImg)}`);
+        pushUndo('Collage d’image', () => undoCreate([pastedImg]));
+        await refresh();
+        const i = tab.items.findIndex((e) => e.path === pastedImg);
+        if (i >= 0) { tab.focus = tab.anchor = i; scrollToItem(i); paintSelection(); }
+        return;
+      }
+    } catch (e) { toast(cleanError(e), 'error'); return; }
+    toast('Le presse-papiers ne contient aucun fichier ni image');
+    return;
+  }
   let created = [];
   try {
     created = await pasteWithPrompt(clip.paths, tab.path, clip.cut);
@@ -1274,7 +1336,7 @@ async function doNewFolder() {
   if (tab.path === HOME || blockedVirtual()) return;
   try {
     const p = await invoke('create_folder', { parent: tab.path });
-    pushUndo('Nouveau dossier', () => undoCreate([p]));
+    pushUndo('Nouveau dossier', () => undoCreate([p]), () => undoTrash([p]));
     tab.filter = ''; els.search.value = '';
     tab.selected = new Set([p]);
     await refresh();
@@ -1286,11 +1348,13 @@ async function doNewFolder() {
 function startRename(i) {
   const e = tab.items[i];
   if (!e) return;
+  cancelSlowRename();
   scrollToItem(i);
   const el = itemEl(i);
   if (!el) return;
   renaming = true;
   const label = el.querySelector('.name span, .label');
+  if (!label) { renaming = false; return; }
   const input = document.createElement('input');
   input.className = 'rename-input';
   // Extension masquée : on ne renomme que le nom, l'extension est conservée
@@ -1303,33 +1367,50 @@ function startRename(i) {
   input.setSelectionRange(0, dot > 0 ? dot : input.value.length);
 
   let done = false;
-  const finish = async (commit) => {
+  const finish = async (commit, tabStep = 0) => {
     if (done) return;
     done = true;
     const v = input.value.trim() && input.value.trim() + keepExt;
     renaming = false;
+    let curIdx = i;
     if (commit && v && v !== e.name) {
       try {
         const np = await invoke('rename_entry', { path: e.path, newName: v });
         const comp = await renameCompanions(e, np); // les fichiers voisins d'un modèle d'IA suivent (kaneos.js)
         moveTag(e.path, np); // étiquette et note suivent le fichier
-        pushUndo(`Renommage de « ${e.name} »`, async () => { await invoke('rename_entry', { path: np, newName: e.name }); moveTag(np, e.path); await undoCompanions(comp); });
+        pushUndo(
+          `Renommage de « ${e.name} »`,
+          async () => { await invoke('rename_entry', { path: np, newName: e.name }); moveTag(np, e.path); await undoCompanions(comp); },
+          async () => { await invoke('rename_entry', { path: e.path, newName: v }); moveTag(e.path, np); await renameCompanions(e, np); },
+        );
         tab.selected = new Set([np]);
         await refresh();
-        tab.focus = tab.anchor = tab.items.findIndex((x) => x.path === np);
+        curIdx = tab.items.findIndex((x) => x.path === np);
+        tab.focus = tab.anchor = curIdx;
         scrollToItem(tab.focus);
         paintSelection();
-        els.content.focus();
-        return;
-      } catch (err) { toast(cleanError(err), 'error'); }
+      } catch (err) {
+        toast(cleanError(err), 'error');
+        renderWindow(true);
+      }
+    } else {
+      renderWindow(true);
     }
-    renderWindow(true);
+    if (tabStep && tab.items.length > 1 && curIdx >= 0) {
+      const nextIdx = (curIdx + tabStep + tab.items.length) % tab.items.length;
+      selectOnly(nextIdx);
+      tab.focus = nextIdx;
+      paintSelection();
+      requestAnimationFrame(() => startRename(nextIdx));
+      return;
+    }
     els.content.focus();
   };
   input.addEventListener('keydown', (ev) => {
     ev.stopPropagation();
-    if (ev.key === 'Enter') finish(true);
-    else if (ev.key === 'Escape') finish(false);
+    if (ev.key === 'Enter') { ev.preventDefault(); finish(true); }
+    else if (ev.key === 'Escape') { ev.preventDefault(); finish(false); }
+    else if (ev.key === 'Tab') { ev.preventDefault(); finish(true, ev.shiftKey ? -1 : 1); }
   });
   input.addEventListener('blur', () => finish(true));
   for (const t of ['click', 'dblclick', 'mousedown']) input.addEventListener(t, (ev) => ev.stopPropagation());
@@ -1671,6 +1752,99 @@ els.splitter.addEventListener('pointerdown', (ev) => {
 
 /* ---------------- Barre d'adresse ---------------- */
 
+const SHELL_FOLDERS = {
+  startup: '%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup',
+  'common startup': '%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup',
+  appdata: '%APPDATA%',
+  localappdata: '%LOCALAPPDATA%',
+  sendto: '%APPDATA%\\Microsoft\\Windows\\SendTo',
+  recent: '%APPDATA%\\Microsoft\\Windows\\Recent',
+  desktop: '%USERPROFILE%\\Desktop',
+  downloads: '%USERPROFILE%\\Downloads',
+  documents: '%USERPROFILE%\\Documents',
+  personal: '%USERPROFILE%\\Documents',
+  pictures: '%USERPROFILE%\\Pictures',
+  'my pictures': '%USERPROFILE%\\Pictures',
+  videos: '%USERPROFILE%\\Videos',
+  'my video': '%USERPROFILE%\\Videos',
+  music: '%USERPROFILE%\\Music',
+  'my music': '%USERPROFILE%\\Music',
+  temp: '%TEMP%',
+  programs: '%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs',
+  profile: '%USERPROFILE%',
+  recyclebinfolder: TRASH,
+  networkfolder: NETWORK,
+  mycomputerfolder: HOME,
+};
+
+let addrSuggestEl = null;
+let addrSuggestItems = [];
+let addrSuggestIdx = -1;
+let addrSuggestTimer = 0;
+let addrSuggestSeq = 0;
+
+function hideAddrSuggest() {
+  clearTimeout(addrSuggestTimer);
+  addrSuggestItems = [];
+  addrSuggestIdx = -1;
+  if (addrSuggestEl) addrSuggestEl.hidden = true;
+}
+
+function ensureAddrSuggest() {
+  if (addrSuggestEl) return addrSuggestEl;
+  addrSuggestEl = document.createElement('div');
+  addrSuggestEl.id = 'addr-suggest';
+  addrSuggestEl.className = 'addr-suggest';
+  addrSuggestEl.hidden = true;
+  document.body.append(addrSuggestEl);
+  addrSuggestEl.addEventListener('mousedown', (ev) => {
+    const btn = ev.target.closest('button[data-i]');
+    if (!btn) return;
+    ev.preventDefault();
+    const item = addrSuggestItems[+btn.dataset.i];
+    if (!item) return;
+    closeAddress();
+    navigate(item.path);
+    els.content.focus();
+  });
+  return addrSuggestEl;
+}
+
+function renderAddrSuggest() {
+  const box = ensureAddrSuggest();
+  if (!addrSuggestItems.length || els.addressInput.hidden) { box.hidden = true; return; }
+  const r = els.address.getBoundingClientRect();
+  box.style.left = r.left + 'px';
+  box.style.top = (r.bottom + 4) + 'px';
+  box.style.width = Math.max(r.width, 260) + 'px';
+  box.innerHTML = addrSuggestItems.map((it, i) =>
+    `<button type="button" data-i="${i}" class="${i === addrSuggestIdx ? 'sel' : ''}"><b>${esc(it.name)}</b><span>${esc(it.path)}</span></button>`
+  ).join('');
+  box.hidden = false;
+}
+
+async function updateAddrSuggest() {
+  const raw = els.addressInput.value.replace(/\//g, '\\');
+  const slash = raw.lastIndexOf('\\');
+  if (slash < 0 || raw.startsWith('shell:')) { hideAddrSuggest(); return; }
+  const parentRaw = raw.slice(0, slash + 1);
+  const prefix = raw.slice(slash + 1).toLowerCase();
+  const seq = ++addrSuggestSeq;
+  try {
+    const resolvedParent = await resolveAddress(parentRaw);
+    if (!resolvedParent || seq !== addrSuggestSeq || els.addressInput.hidden) return;
+    const subs = await invoke('list_subfolders', { path: resolvedParent, showHidden: prefs.showHidden });
+    if (seq !== addrSuggestSeq || els.addressInput.hidden) return;
+    addrSuggestItems = (subs || [])
+      .filter((s) => !prefix || s.name.toLowerCase().startsWith(prefix))
+      .slice(0, 10);
+    addrSuggestIdx = -1;
+    renderAddrSuggest();
+  } catch {
+    if (seq === addrSuggestSeq) hideAddrSuggest();
+  }
+}
+
 function editAddress() {
   els.crumbs.hidden = true;
   els.addressInput.hidden = false;
@@ -1679,6 +1853,7 @@ function editAddress() {
   els.addressInput.select();
 }
 function closeAddress() {
+  hideAddrSuggest();
   els.addressInput.hidden = true;
   els.crumbs.hidden = false;
 }
@@ -1692,11 +1867,87 @@ els.address.addEventListener('auxclick', (ev) => {
   const c = ev.target.closest('.crumb');
   if (c && ev.button === 1) newTab(c.dataset.path, { activate: false });
 });
+els.address.addEventListener('contextmenu', (ev) => {
+  if (ev.target === els.addressInput) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  const c = ev.target.closest('.crumb');
+  const p = c ? c.dataset.path : tab.path;
+  const isReal = p && p !== HOME && p !== TRASH && p !== NETWORK;
+  showMenu(ev.clientX, ev.clientY, [
+    isReal && { label: 'Copier l’adresse', run: () => copyPaths([p]) },
+    { label: 'Modifier l’adresse', kbd: 'Alt+D', run: editAddress },
+    isReal && '-',
+    isReal && { label: 'Ouvrir dans un nouvel onglet', run: () => newTab(p, { activate: false }) },
+    isReal && { label: 'Ouvrir dans une nouvelle fenêtre', run: () => winCall('new_window', { path: p }) },
+    isReal && { label: 'Ouvrir dans le Terminal', run: () => openTerminal(p) },
+  ]);
+});
+els.addressInput.addEventListener('input', () => {
+  clearTimeout(addrSuggestTimer);
+  addrSuggestTimer = setTimeout(updateAddrSuggest, 90);
+});
 els.addressInput.addEventListener('keydown', async (ev) => {
-  if (ev.key === 'Escape') { closeAddress(); els.content.focus(); }
+  if (ev.key === 'Escape') {
+    if (addrSuggestEl && !addrSuggestEl.hidden) { ev.preventDefault(); hideAddrSuggest(); return; }
+    closeAddress();
+    els.content.focus();
+    return;
+  }
+  if (addrSuggestItems.length && !addrSuggestEl?.hidden) {
+    if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+      ev.preventDefault();
+      const dir = ev.key === 'ArrowDown' ? 1 : -1;
+      addrSuggestIdx = addrSuggestIdx < 0
+        ? (dir > 0 ? 0 : addrSuggestItems.length - 1)
+        : (addrSuggestIdx + dir + addrSuggestItems.length) % addrSuggestItems.length;
+      els.addressInput.value = addrSuggestItems[addrSuggestIdx].path;
+      renderAddrSuggest();
+      return;
+    }
+    if (ev.key === 'Tab') {
+      ev.preventDefault();
+      const pick = addrSuggestItems[addrSuggestIdx >= 0 ? addrSuggestIdx : 0];
+      if (pick) {
+        els.addressInput.value = pick.path.replace(/\\+$/, '') + '\\';
+        updateAddrSuggest();
+      }
+      return;
+    }
+  }
   if (ev.key !== 'Enter') return;
   const typed = els.addressInput.value.trim().replace(/^"|"$/g, '');
   closeAddress();
+  // Commandes rapides de l'Explorateur Windows : cmd, powershell, wt dans le dossier courant
+  const cmdKey = typed.toLowerCase();
+  const curDir = tab.path && tab.path !== HOME && !tab.virtual && !tab.trash && !tab.net ? tab.path : 'C:\\';
+  if (cmdKey === 'cmd' || cmdKey === 'cmd.exe') {
+    invoke('open_terminal_kind', { path: curDir, kind: 'cmd' }).catch((e) => toast(cleanError(e), 'error'));
+    els.content.focus();
+    return;
+  }
+  if (cmdKey === 'powershell' || cmdKey === 'powershell.exe' || cmdKey === 'pwsh') {
+    invoke('open_terminal_kind', { path: curDir, kind: 'powershell' }).catch((e) => toast(cleanError(e), 'error'));
+    els.content.focus();
+    return;
+  }
+  if (cmdKey === 'wt' || cmdKey === 'wt.exe') {
+    invoke('open_terminal_kind', { path: curDir, kind: 'wt' }).catch((e) => toast(cleanError(e), 'error'));
+    els.content.focus();
+    return;
+  }
+  // Raccourcis Windows « shell:... » (ex. shell:startup, shell:appdata, shell:sendto, shell:recent…)
+  if (cmdKey.startsWith('shell:')) {
+    const alias = cmdKey.slice(6).trim();
+    const mapped = SHELL_FOLDERS[alias];
+    if (mapped) {
+      if (mapped === TRASH || mapped === NETWORK || mapped === HOME) { await navigate(mapped); els.content.focus(); return; }
+      const expanded = await resolveAddress(mapped);
+      await navigate(expanded || HOME);
+      els.content.focus();
+      return;
+    }
+  }
   // Adresse web : ouverte dans le navigateur, comme dans l'Explorateur
   if (/^(https?:\/\/|www\.)/i.test(typed)) { winCall('open_path', { path: /^www\./i.test(typed) ? 'https://' + typed : typed }); return; }
   const p = await resolveAddress(typed);
@@ -1854,34 +2105,76 @@ function blankMenu() {
 
 /* ---------------- Événements ---------------- */
 
+// Renommage au double clic lent sur le nom d'un élément déjà sélectionné (comme l'Explorateur Windows)
+let slowRenameTimer = 0;
+let slowRenameLast = { path: '', time: 0 };
+function cancelSlowRename() { clearTimeout(slowRenameTimer); slowRenameTimer = 0; }
+
 els.content.addEventListener('click', (ev) => {
   const sortBtn = ev.target.closest('[data-sort]');
   if (sortBtn) {
+    cancelSlowRename();
     const k = sortBtn.dataset.sort;
     setSort(k, prefs.sortKey === k ? -prefs.sortDir : 1);
     return;
   }
   const card = ev.target.closest('.card');
   if (card) {
+    cancelSlowRename();
     if (clicksOpen(cardEntry(card))) { if (ev.detail < 2) openCard(card); }
     else selectCard(card);
     return;
   }
-  if (isHomeView()) { selectCard(null); return; }
-  if (suppressClick) return; // fin d'un glisser-déposer
+  if (isHomeView()) { cancelSlowRename(); selectCard(null); return; }
+  if (suppressClick) { cancelSlowRename(); return; } // fin d'un glisser-déposer
   const it = ev.target.closest('.item');
-  if (!it) { if (!ev.target.closest('.list-head')) clearSelection(); return; }
+  if (!it) {
+    cancelSlowRename();
+    slowRenameLast = { path: '', time: 0 };
+    if (!ev.target.closest('.list-head')) clearSelection();
+    return;
+  }
   const i = +it.dataset.i;
+  const entry = tab.items[i];
+  const wasSingleSelected = !!entry && !ev.ctrlKey && !ev.shiftKey && !ev.altKey
+    && tab.selected.size === 1 && tab.selected.has(entry.path);
+  const clickedName = !!ev.target.closest('.name span, .label');
+  const elapsed = Date.now() - slowRenameLast.time;
+  const canSlowRename = wasSingleSelected && clickedName && ev.detail === 1
+    && !renaming && !clicksOpen(entry) && !tab.virtual && !tab.trash && !(tab.net && !tab.deep)
+    && (slowRenameLast.path !== entry.path || elapsed >= 400);
+  cancelSlowRename();
+
   if (ev.shiftKey && tab.anchor >= 0) selectRange(tab.anchor, i, ev.ctrlKey);
   else if (ev.ctrlKey) toggleSel(i);
   else selectOnly(i);
   tab.focus = i;
   paintSelection();
+
+  if (canSlowRename) {
+    const targetPath = entry.path;
+    slowRenameTimer = setTimeout(() => {
+      slowRenameTimer = 0;
+      if (!renaming && tab && tab.selected.size === 1 && tab.selected.has(targetPath)) {
+        const curIdx = tab.items.findIndex((x) => x.path === targetPath);
+        if (curIdx >= 0) startRename(curIdx);
+      }
+    }, 420);
+  } else if (entry && !ev.ctrlKey && !ev.shiftKey && !ev.altKey && ev.detail === 1) {
+    slowRenameLast = { path: entry.path, time: Date.now() };
+  } else {
+    slowRenameLast = { path: '', time: 0 };
+  }
   // Option « Ouvrir les éléments en un seul clic »
-  if (ev.detail < 2 && !ev.ctrlKey && !ev.shiftKey && clicksOpen(tab.items[i])) openEntry(tab.items[i]);
+  if (ev.detail < 2 && !ev.ctrlKey && !ev.shiftKey && clicksOpen(tab.items[i])) {
+    cancelSlowRename();
+    openEntry(tab.items[i]);
+  }
 });
 
 els.content.addEventListener('dblclick', (ev) => {
+  cancelSlowRename();
+  slowRenameLast = { path: '', time: 0 };
   const card = ev.target.closest('.card');
   if (card) { if (!clicksOpen(cardEntry(card))) openCard(card); return; }
   const it = ev.target.closest('.item');
@@ -1906,6 +2199,7 @@ els.content.addEventListener('pointermove', (ev) => {
   if (!dragStart) return;
   if (!(ev.buttons & 1)) { dragStart = null; return; }
   if (Math.abs(ev.clientX - dragStart.x) + Math.abs(ev.clientY - dragStart.y) < 8) return;
+  cancelSlowRename();
   const e = tab.items[dragStart.i];
   if (!tab.selected.has(e.path)) { selectOnly(dragStart.i); tab.focus = dragStart.i; paintSelection(); }
   dragStart = null;
@@ -2125,6 +2419,7 @@ els.content.addEventListener('auxclick', (ev) => {
 
 els.content.addEventListener('contextmenu', (ev) => {
   ev.preventDefault();
+  cancelSlowRename();
   const card = ev.target.closest('.card');
   if (card) {
     const p = card.dataset.path;
@@ -2306,6 +2601,7 @@ function selectTextBlock() {
 }
 
 document.addEventListener('keydown', (ev) => {
+  cancelSlowRename();
   const k = ev.key.toLowerCase();
   if (ev.key === 'Escape') hideMenu();
 
@@ -2317,9 +2613,16 @@ document.addEventListener('keydown', (ev) => {
   if (ev.ctrlKey && k === 't') { ev.preventDefault(); newTab(); return; }
   if (ev.ctrlKey && k === 'w') { ev.preventDefault(); closeTab(tab); return; }
   if (ev.ctrlKey && ev.key === 'Tab') { ev.preventDefault(); cycleTab(ev.shiftKey ? -1 : 1); return; }
-  if (ev.ctrlKey && k === 'f') { ev.preventDefault(); els.search.focus(); els.search.select(); return; }
-  if ((ev.ctrlKey && k === 'l') || (ev.altKey && k === 'd')) { ev.preventDefault(); editAddress(); return; }
+  if (ev.ctrlKey && ev.key === 'PageUp') { ev.preventDefault(); cycleTab(-1); return; }
+  if (ev.ctrlKey && ev.key === 'PageDown') { ev.preventDefault(); cycleTab(1); return; }
+  if ((ev.ctrlKey && (k === 'f' || k === 'e')) || ev.key === 'F3') { ev.preventDefault(); els.search.focus(); els.search.select(); return; }
+  if ((ev.ctrlKey && k === 'l') || (ev.altKey && k === 'd') || ev.key === 'F4') { ev.preventDefault(); editAddress(); return; }
   if (ev.altKey && k === 'p') { ev.preventDefault(); togglePreview(); return; }
+  if (ev.key === 'F11' && (typeof viewerEl === 'undefined' || !viewerEl || viewerEl.hidden)) {
+    ev.preventDefault();
+    appWin.isFullscreen().then((fs) => appWin.setFullscreen(!fs)).catch(() => {});
+    return;
+  }
   if (ev.key === 'F5') { ev.preventDefault(); refresh(true); return; }
   if (ev.altKey && ev.key === 'ArrowLeft') { ev.preventDefault(); goBack(); return; }
   if (ev.altKey && ev.key === 'ArrowRight') { ev.preventDefault(); goForward(); return; }
@@ -2357,6 +2660,8 @@ document.addEventListener('keydown', (ev) => {
     const actions = {
       a: () => { tab.items.forEach((e) => tab.selected.add(e.path)); paintSelection(); },
       c: () => doCopy(false), x: () => doCopy(true), v: doPaste, h: toggleHidden,
+      d: () => { if (!ev.shiftKey && !ev.altKey && !isHomeView() && tab.selected.size) doTrash(); },
+      r: () => { if (!ev.shiftKey && !ev.altKey && !tab.trash) refresh(true); },
       1: () => setView('list'), 2: () => setView('grid'),
       enter: () => selectedEntries().filter((e) => e.is_dir).forEach((e) => newTab(e.path, { activate: false })),
     };
