@@ -129,6 +129,148 @@ async fn list_dir(path: String) -> Result<Vec<Entry>, String> {
     tauri::async_runtime::spawn_blocking(move || list_dir_sync(&path)).await.map_err(err)?
 }
 
+/// Cache mémoire des noms traduits `desktop.ini` (ex. « Screenshots » -> « Captures d'écran ») :
+/// évite `desktop.ini.exists()` + `SHGetFileInfoW` à chaque navigation ou actualisation.
+#[cfg(windows)]
+fn cached_display_name(full_path: &str, name: &str, modified: u64) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Mutex<HashMap<String, (u64, Option<String>)>>> = OnceLock::new();
+    let key = full_path.to_lowercase();
+    if let Ok(c) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        if let Some((mt, val)) = c.get(&key) {
+            if *mt == modified {
+                return val.clone();
+            }
+        }
+    }
+    let val = if Path::new(full_path).join("desktop.ini").exists() {
+        win::display_name(full_path).filter(|d| !d.eq_ignore_ascii_case(name) || d != name)
+    } else {
+        None
+    };
+    if let Ok(mut c) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        if c.len() > 4096 {
+            c.clear();
+        }
+        c.insert(key, (modified, val.clone()));
+    }
+    val
+}
+
+/// Lecture native haute vitesse sous Windows : `FindFirstFileExW` + `FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`
+/// (tampon noyau 64 Ko, zéro `metadata()` supplémentaire par fichier, attributs et dates directement dans `WIN32_FIND_DATAW`).
+#[cfg(windows)]
+fn list_dir_sync(path: &str) -> Result<Vec<Entry>, String> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
+        WIN32_FIND_DATAW,
+    };
+
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    let base = if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        format!("{trimmed}\\")
+    } else if trimmed.is_empty() {
+        path.to_string()
+    } else {
+        format!("{trimmed}\\")
+    };
+    let search_pattern = if base.len() > 240 && !base.starts_with("\\\\") {
+        format!("\\\\?\\{base}*")
+    } else {
+        format!("{base}*")
+    };
+    let wide: Vec<u16> = search_pattern.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    let handle = unsafe {
+        FindFirstFileExW(
+            wide.as_ptr(),
+            FindExInfoBasic,
+            &mut data as *mut _ as *mut _,
+            FindExSearchNameMatch,
+            std::ptr::null(),
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    };
+    if handle.is_null() || handle == (-1isize) as *mut _ {
+        let os_err = std::io::Error::last_os_error();
+        if os_err.raw_os_error() == Some(2) && Path::new(path).is_dir() {
+            return Ok(Vec::new());
+        }
+        return Err(os_err.to_string());
+    }
+
+    let ft_ms = |lo: u32, hi: u32| -> u64 {
+        let ticks = ((hi as u64) << 32) | (lo as u64);
+        ticks.saturating_sub(116_444_736_000_000_000) / 10_000
+    };
+
+    let mut out = Vec::with_capacity(256);
+    loop {
+        let c = &data.cFileName;
+        let is_dot = c[0] == b'.' as u16 && (c[1] == 0 || (c[1] == b'.' as u16 && c[2] == 0));
+        if !is_dot {
+            let len = c.iter().position(|&ch| ch == 0).unwrap_or(c.len());
+            let name = String::from_utf16_lossy(&c[..len]);
+            let mut full_path = String::with_capacity(base.len() + name.len());
+            full_path.push_str(&base);
+            full_path.push_str(&name);
+
+            let attrs = data.dwFileAttributes;
+            let hidden = attrs & ATTR_HIDDEN != 0;
+            let protected = attrs & (ATTR_HIDDEN | ATTR_SYSTEM) == (ATTR_HIDDEN | ATTR_SYSTEM);
+            let mut is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
+            let mut size = if is_dir {
+                0
+            } else {
+                ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64)
+            };
+            let mut modified = ft_ms(data.ftLastWriteTime.dwLowDateTime, data.ftLastWriteTime.dwHighDateTime);
+            let mut created = ft_ms(data.ftCreationTime.dwLowDateTime, data.ftCreationTime.dwHighDateTime);
+
+            // Seul un lien symbolique de fichier (`IO_REPARSE_TAG_SYMLINK` sans attribut dossier) peut pointer vers un dossier :
+            // les jonctions ont déjà `FILE_ATTRIBUTE_DIRECTORY`, et les fichiers OneDrive en ligne ne sont jamais touchés.
+            if !is_dir && (attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0) && data.dwReserved0 == IO_REPARSE_TAG_SYMLINK {
+                if let Ok(m) = fs::metadata(&full_path) {
+                    is_dir = m.is_dir();
+                    size = if is_dir { 0 } else { m.len() };
+                    modified = millis(m.modified());
+                    created = millis(m.created());
+                }
+            }
+
+            let display = if is_dir && attrs & (ATTR_READONLY | ATTR_SYSTEM) != 0 {
+                cached_display_name(&full_path, &name, modified)
+            } else {
+                None
+            };
+
+            out.push(Entry {
+                name,
+                path: full_path,
+                is_dir,
+                size,
+                modified,
+                created,
+                hidden,
+                protected,
+                attrs,
+                display,
+            });
+        }
+        if unsafe { FindNextFileW(handle, &mut data) } == 0 {
+            break;
+        }
+    }
+    unsafe {
+        let _ = FindClose(handle);
+    }
+    Ok(out)
+}
+
+#[cfg(not(windows))]
 fn list_dir_sync(path: &str) -> Result<Vec<Entry>, String> {
     let rd = fs::read_dir(path).map_err(err)?;
     let mut out = Vec::with_capacity(256);
@@ -136,20 +278,12 @@ fn list_dir_sync(path: &str) -> Result<Vec<Entry>, String> {
         let Ok(mut meta) = e.metadata() else { continue };
         let hidden = is_hidden(&meta);
         let attrs = attributes(&meta);
-        // Suit les liens symboliques / jonctions pour savoir si c'est un dossier
         if meta.file_type().is_symlink() {
             if let Ok(m) = fs::metadata(e.path()) {
                 meta = m;
             }
         }
         let is_dir = meta.is_dir();
-        // Dossiers personnalisés (desktop.ini) : nom traduit affiché par l'Explorateur,
-        // ex. « Screenshots » -> « Captures d'écran », « Camera Roll » -> « Pellicule »
-        let mut display = None;
-        #[cfg(windows)]
-        if is_dir && attrs & (ATTR_READONLY | ATTR_SYSTEM) != 0 && e.path().join("desktop.ini").exists() {
-            display = win::display_name(&e.path().to_string_lossy()).filter(|d| *d != e.file_name().to_string_lossy());
-        }
         out.push(Entry {
             name: e.file_name().to_string_lossy().into_owned(),
             path: e.path().to_string_lossy().into_owned(),
@@ -160,7 +294,7 @@ fn list_dir_sync(path: &str) -> Result<Vec<Entry>, String> {
             hidden,
             protected: attrs & (ATTR_HIDDEN | ATTR_SYSTEM) == (ATTR_HIDDEN | ATTR_SYSTEM),
             attrs,
-            display,
+            display: None,
         });
     }
     Ok(out)
@@ -474,6 +608,7 @@ async fn open_path(path: String) -> Result<(), String> {
 /// Ouvre l'explorateur Windows en sélectionnant l'élément.
 #[tauri::command]
 async fn reveal_path(path: String) -> Result<(), String> {
+    BYPASS_GUARD_UNTIL.store(now_ms() + 3000, std::sync::atomic::Ordering::Relaxed);
     blocking(move || -> Result<(), String> {
         opener::reveal(&path).map_err(err)
     })
@@ -1162,7 +1297,12 @@ fn main_fn_name(type_name: &str) -> String {
 /// Fenêtres modales de Windows : elles font tourner leur propre boucle de messages (Kane reste réactif),
 /// mais retardent les signaux de la surveillance tant qu'elles sont ouvertes. Ce n'est pas un blocage.
 fn is_modal_task(name: &str) -> bool {
-    name.starts_with("glisser") || name.starts_with("menu Windows") || name.starts_with("boîte")
+    name.starts_with("glisser") || name.starts_with("menu Windows") || name.starts_with("boîte") || name.starts_with("Propriétés")
+}
+
+/// Au moins une fenêtre Kane est-elle visible à l'écran ? (en mode arrière-plan, `main` reste garée invisible).
+fn any_visible_window(app: &tauri::AppHandle) -> bool {
+    app.webview_windows().values().any(|w| w.is_visible().unwrap_or(false))
 }
 
 /// Toutes les commandes de la page passent ici (sur le fil principal ; les commandes « async » repartent aussitôt).
@@ -1177,7 +1317,7 @@ fn tracked<R: tauri::Runtime>(h: impl Fn(tauri::ipc::Invoke<R>) -> bool + Send +
 /// la durée du blocage est notée dans demarrage.log quand il reprend (ou toutes les 30 s s'il reste bloqué).
 fn start_main_thread_watchdog(app: tauri::AppHandle) {
     std::thread::spawn(move || loop {
-        if app.webview_windows().is_empty() {
+        if !any_visible_window(&app) {
             std::thread::sleep(Duration::from_secs(4));
             continue;
         }
@@ -1241,22 +1381,29 @@ fn open_window_select(app: &tauri::AppHandle, path: &str, select: Option<&str>) 
 }
 
 /// Fenêtre principale (celle qui mémorise les onglets) : créée à la demande, au démarrage normal ou au premier appel en mode arrière-plan.
-/// Si elle existe déjà, elle passe devant. `launch` : dossier à ouvrir (lu par la page via `launch_path`).
+/// Si elle existe déjà (visible ou garée en arrière-plan), elle passe devant instantanément (< 10 ms). `launch` : dossier à ouvrir.
 fn ensure_main_window(app: &tauri::AppHandle, launch: Option<String>, select: Option<String>) -> Result<(), String> {
     start_ui_threads(app);
+    #[cfg(windows)]
+    win::eco_mode(false);
     if let Some(w) = app.get_webview_window("main") {
+        let was_visible = w.is_visible().unwrap_or(false);
         let _ = w.show();
         let _ = w.unminimize();
         #[cfg(windows)]
         if let Ok(h) = w.hwnd() {
             win::raise(h, true);
         }
+        let _ = w.set_focus();
+        if !was_visible {
+            let p = launch.unwrap_or_else(|| HOME_ARG.to_string());
+            let _ = app.emit_to("main", "window-reopen", serde_json::json!({ "path": p, "select": select }));
+        } else if let Some(p) = launch {
+            let _ = app.emit_to("main", "open-here", serde_json::json!({ "path": p, "select": select }));
+        }
         return Ok(());
     }
-    // Une seule création à la fois (1.26.1). Le 26/11, Kane lancé pendant qu'une fenêtre de l'Explorateur s'ouvrait
-    // (gardien, second lancement) a créé DEUX fenêtres « main » dans la même seconde : Tauri ne savait plus à laquelle
-    // répondre, les appels d'une des deux étaient refusés sans fin (fenêtre vide, « drives met du temps à répondre »).
-    // Celui qui arrive pendant une création laisse faire l'autre (show_path attend puis ouvre une fenêtre à part).
+    // Une seule création à la fois (1.26.1).
     let Some(_claim) = MainClaim::take() else { return Ok(()) };
     if app.get_webview_window("main").is_some() {
         return Ok(());
@@ -1290,21 +1437,69 @@ impl Drop for MainClaim {
     }
 }
 
-/// Un autre Kane (ou un programme) demande un dossier : nouvelle fenêtre si Kane en a déjà une, sinon la fenêtre principale.
-/// Toujours appelé depuis un fil à part (second lancement, gardien de l'Explorateur) : les demandes passent une par une,
-/// et attendent la fin d'une création de fenêtre en cours (démarrage) avant de décider (1.26.1).
-fn show_path(app: &tauri::AppHandle, path: &str, select: Option<&str>) {
+/// Remet une demande d'ouverture externe (Windows + E, double-clic Bureau, « Afficher dans le dossier », gardien) :
+/// - Si aucune fenêtre Kane n'est visible : réveille la fenêtre principale garée (< 10 ms) ou la crée.
+/// - Si une fenêtre est déjà visible : ouvre un nouvel onglet dedans (instantané, sauf si `force_new_window` = Windows + E / `--new-window`).
+fn deliver_open_request(app: &tauri::AppHandle, path: &str, select: Option<&str>, force_new_window: bool) {
     static GATE: Mutex<()> = Mutex::new(());
     let _gate = GATE.lock().unwrap_or_else(|e| e.into_inner());
     let t0 = Instant::now();
     while (MAIN_CREATING.load(std::sync::atomic::Ordering::SeqCst) || CREATING.load(std::sync::atomic::Ordering::SeqCst) > 0) && t0.elapsed() < Duration::from_secs(20) {
-        std::thread::sleep(Duration::from_millis(30));
+        std::thread::sleep(Duration::from_millis(20));
     }
-    if app.get_webview_window("main").is_some() || !app.webview_windows().is_empty() {
-        let _ = open_window_select(app, path, select);
+    #[cfg(windows)]
+    win::eco_mode(false);
+
+    let visible_target = app
+        .webview_windows()
+        .into_iter()
+        .filter(|(_, w)| w.is_visible().unwrap_or(false))
+        .find(|(_, w)| w.is_focused().unwrap_or(false))
+        .map(|(l, _)| l)
+        .or_else(|| {
+            app.get_webview_window("main")
+                .filter(|w| w.is_visible().unwrap_or(false))
+                .map(|_| "main".to_string())
+        })
+        .or_else(|| {
+            app.webview_windows()
+                .into_iter()
+                .find(|(_, w)| w.is_visible().unwrap_or(false))
+                .map(|(l, _)| l)
+        });
+
+    if let Some(label) = visible_target {
+        if force_new_window {
+            // Si la fenêtre principale était garée pendant qu'une fenêtre secondaire restait ouverte, on la réveille d'abord
+            if label != "main" {
+                if let Some(main_w) = app.get_webview_window("main") {
+                    if !main_w.is_visible().unwrap_or(false) {
+                        let _ = ensure_main_window(app, Some(path.to_string()), select.map(String::from));
+                        return;
+                    }
+                }
+            }
+            let _ = open_window_select(app, path, select);
+        } else {
+            if let Some(w) = app.get_webview_window(&label) {
+                let _ = w.show();
+                let _ = w.unminimize();
+                #[cfg(windows)]
+                if let Ok(hwnd) = w.hwnd() {
+                    win::raise(hwnd, true);
+                }
+                let _ = w.set_focus();
+            }
+            let _ = app.emit_to(label.as_str(), "open-here", serde_json::json!({ "path": path, "select": select }));
+        }
     } else {
         let _ = ensure_main_window(app, Some(path.to_string()), select.map(String::from));
     }
+}
+
+#[allow(dead_code)]
+fn show_path(app: &tauri::AppHandle, path: &str, select: Option<&str>) {
+    deliver_open_request(app, path, select, path == HOME_ARG && select.is_none());
 }
 
 /// Fenêtre par défaut haute (1200×1190) : réduite si l'écran est plus petit, puis recentrée.
@@ -1346,7 +1541,7 @@ fn start_ui_threads(app: &tauri::AppHandle) {
             std::thread::spawn(move || {
                 let mut last = win::network_signature();
                 loop {
-                    if handle.webview_windows().is_empty() {
+                    if !any_visible_window(&handle) {
                         std::thread::sleep(std::time::Duration::from_secs(4));
                         continue;
                     }
@@ -1377,7 +1572,7 @@ fn start_ui_threads(app: &tauri::AppHandle) {
                 use windows::Win32::Storage::FileSystem::GetLogicalDrives;
                 let mut last = unsafe { GetLogicalDrives() };
                 loop {
-                    if handle.webview_windows().is_empty() {
+                    if !any_visible_window(&handle) {
                         std::thread::sleep(std::time::Duration::from_secs(4));
                         continue;
                     }
@@ -1400,6 +1595,7 @@ fn start_ui_threads(app: &tauri::AppHandle) {
 /* ---------- Kane en arrière-plan (lancé avec Windows, sans fenêtre) ---------- */
 
 static BACKGROUND_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FORCE_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const SETTINGS_KEY: &str = r"Software\Kane Explorer";
 
@@ -1434,14 +1630,19 @@ fn set_background(on: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Plus aucune fenêtre : après un court délai, la mémoire est rendue à Windows et le processus passe en mode économe.
+/// Quitte complètement Kane Explorer (même lorsque le mode arrière-plan est activé).
+#[tauri::command]
+fn quit_app(app: tauri::AppHandle) {
+    FORCE_EXIT.store(true, std::sync::atomic::Ordering::SeqCst);
+    app.exit(0);
+}
+
+/// Plus aucune fenêtre visible : après un court délai, le processus passe en mode économe (EcoQoS).
 fn schedule_idle(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(2500));
-        // (une fenêtre en cours de création n'est pas encore dans la liste de Tauri)
-        if app.webview_windows().is_empty() && CREATING.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-            // (1.24.2 : la mémoire n'est plus vidée de force ; sous charge — génération d'images — la réouverture
-            // relisait tout depuis le fichier d'échange et la fenêtre mettait des secondes à arriver)
+        // (une fenêtre en cours de création n'est pas encore visible dans Tauri)
+        if !any_visible_window(&app) && CREATING.load(std::sync::atomic::Ordering::SeqCst) == 0 {
             #[cfg(windows)]
             win::eco_mode(true);
         }
@@ -1503,6 +1704,8 @@ async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
 /* ---------- Remplacer l'Explorateur Windows (fenêtres ouvertes par d'autres programmes) ---------- */
 
 static GUARD_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Laisse passer une ouverture explicite de l'Explorateur Windows demandée par Kane (`open_in_windows_explorer`, `reveal_path`).
+static BYPASS_GUARD_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Active / désactive le remplacement des fenêtres de l'Explorateur Windows (Options). Mémorisé dans le registre :
 /// le processus en arrière-plan (sans page web) le relit au démarrage.
@@ -1510,77 +1713,112 @@ static GUARD_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 fn explorer_guard(on: bool) {
     GUARD_ON.store(on, std::sync::atomic::Ordering::Relaxed);
     #[cfg(windows)]
-    let _ = win::reg_set(SETTINGS_KEY, Some("GuardExplorer"), if on { "1" } else { "0" });
+    {
+        win::CLOAK_EXPLORER.store(on, std::sync::atomic::Ordering::Relaxed);
+        let _ = win::reg_set(SETTINGS_KEY, Some("GuardExplorer"), if on { "1" } else { "0" });
+    }
 }
 
-/// Une nouvelle fenêtre de l'Explorateur Windows (« Afficher dans le dossier » d'un navigateur ou d'un jeu, recherche Windows, lien de dossier…)
-/// est fermée aussitôt et son dossier s'ouvre dans Kane, élément sélectionné compris. Détection par évènement système : aucune surveillance
-/// en boucle. Accueil, Ce PC, Bibliothèques et Galerie (1.18.1, `virtual_place`) s'ouvrent aussi dans Kane. Les fenêtres déjà ouvertes
-/// au lancement de Kane, la Corbeille, le Panneau de configuration et les autres dossiers virtuels ne sont pas touchés.
+/// Emplacements système réservés à Windows (Panneau de configuration, Périphériques, Connexions réseau, Outils d'administration).
+#[cfg(windows)]
+fn is_windows_only_virtual(id: &str) -> bool {
+    let guid = id.trim_start_matches("::").trim_matches(|c| c == '{' || c == '}').to_ascii_uppercase();
+    let head = guid.split('\\').next().unwrap_or(&guid).trim_matches(|c| c == '{' || c == '}');
+    matches!(
+        head,
+        "26EE0668-A00A-44D7-9371-BEB064C98683" // Panneau de configuration (catégories)
+        | "21EC2020-3AEA-1069-A2DD-08002B30309D" // Panneau de configuration (tous les éléments)
+        | "5399E694-6CE5-4D6C-8FCE-1D8870FDCBA0" // Panneau de configuration
+        | "ED7BA470-8E54-465E-825C-99712043E01C" // Mode Dieu (toutes les tâches)
+        | "A8A91A66-3A7D-4424-8D24-04E180695C7A" // Périphériques et imprimantes
+        | "7007ACC7-3202-11D1-AAD2-00805FC1270E" // Connexions réseau
+        | "D20EA4E1-3957-11D2-A40B-0C5020524153" // Outils d'administration
+        | "7BE9D83C-A729-4D97-B5A7-1B7313C39E0A" // Programmes et fonctionnalités
+    )
+}
+
+/// Une nouvelle fenêtre de l'Explorateur Windows (« Afficher dans le dossier » d'un navigateur ou d'un jeu, recherche Windows, Corbeille du Bureau…)
+/// est masquée dès `EVENT_OBJECT_SHOW` (zéro flash visuel), lue en ~20-60 ms, fermée aussitôt et reprise dans Kane, élément sélectionné compris.
+/// Le Panneau de configuration et les applets système restent à Windows et réapparaissent immédiatement.
 #[cfg(windows)]
 fn start_explorer_guard(app: tauri::AppHandle) {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::sync::atomic::Ordering;
-    let (tx, rx) = std::sync::mpsc::channel::<isize>();
-    let existing: HashSet<isize> = win::explorer_hwnds().into_iter().collect();
-    win::watch_explorer_windows(tx);
+    let (tx, rx) = std::sync::mpsc::channel::<(isize, bool)>();
+    // Reprend aussi les fenêtres de dossiers de l'Explorateur déjà ouvertes si le gardien est actif au lancement
+    let initial: Vec<isize> = if GUARD_ON.load(Ordering::Relaxed) {
+        win::explorer_hwnds()
+    } else {
+        Vec::new()
+    };
+    win::watch_explorer_windows(tx.clone());
+    for h in initial {
+        let _ = tx.send((h, false));
+    }
     std::thread::spawn(move || {
         use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
-        let mut pending: HashMap<isize, u32> = HashMap::new();
+        // hwnd -> (tentatives, WS_EX_LAYERED ajouté par Kane)
+        let mut pending: HashMap<isize, (u32, bool)> = HashMap::new();
         loop {
             // Au repos : le fil dort jusqu'à l'évènement suivant (aucun réveil, aucun CPU)
-            let incoming = if pending.is_empty() { rx.recv().ok() } else { rx.recv_timeout(std::time::Duration::from_millis(120)).ok() };
-            if let Some(h) = incoming {
-                if !existing.contains(&h) && GUARD_ON.load(Ordering::Relaxed) {
-                    pending.entry(h).or_insert(0);
+            let incoming = if pending.is_empty() {
+                rx.recv().ok()
+            } else {
+                rx.recv_timeout(std::time::Duration::from_millis(20)).ok()
+            };
+            if let Some((h, added_layered)) = incoming {
+                let bypassed = now_ms() < BYPASS_GUARD_UNTIL.load(Ordering::Relaxed);
+                if !GUARD_ON.load(Ordering::Relaxed) || bypassed {
+                    if added_layered {
+                        win::uncloak_explorer_window(h, true);
+                    }
+                } else {
+                    pending.entry(h).or_insert((0, added_layered));
                 }
             }
             if !GUARD_ON.load(Ordering::Relaxed) {
-                pending.clear();
+                for (h, (_, added)) in pending.drain() {
+                    if added {
+                        win::uncloak_explorer_window(h, true);
+                    }
+                }
                 continue;
             }
             let hwnds: Vec<isize> = pending.keys().copied().collect();
             for h in hwnds {
-                let attempt = {
-                    let n = pending.entry(h).or_insert(0);
-                    *n += 1;
-                    *n
+                let (attempt, added_layered) = {
+                    let entry = pending.entry(h).or_insert((0, false));
+                    entry.0 += 1;
+                    *entry
                 };
-                // Sans chemin sur disque : Accueil, Ce PC, Bibliothèques (accueil de Kane), Galerie (Images) sont repris aussi
-                let location = win::explorer_location(h).or_else(|| (attempt >= 3).then(|| win::explorer_virtual_id(h).and_then(|id| virtual_place(&id))).flatten());
+                let vid = win::explorer_virtual_id(h);
+                if let Some(ref id) = vid {
+                    if is_windows_only_virtual(id) {
+                        pending.remove(&h);
+                        if added_layered {
+                            win::uncloak_explorer_window(h, true);
+                        }
+                        continue;
+                    }
+                }
+                let location = win::explorer_location(h)
+                    .or_else(|| (attempt >= 2).then(|| vid.as_deref().and_then(virtual_place)).flatten());
                 match location {
-                    // L'élément à mettre en évidence arrive un peu après la fenêtre : on patiente quelques instants
-                    Some((_, None)) if attempt < 4 => {}
+                    // Laisse 2 cycles (40 ms, fenêtre invisible) à `SHOpenFolderAndSelectItems` pour renseigner `SelectedItems()`
+                    Some((_, None)) if attempt < 3 => {}
                     Some((path, select)) => {
                         pending.remove(&h);
                         win::close_window(h);
-                        let target = app
-                            .webview_windows()
-                            .into_iter()
-                            .find(|(_, w)| w.is_focused().unwrap_or(false))
-                            .map(|(l, _)| l)
-                            .or_else(|| app.get_webview_window("main").map(|_| "main".to_string()))
-                            .or_else(|| app.webview_windows().keys().next().cloned());
-                        match target {
-                            Some(label) => {
-                                if let Some(w) = app.get_webview_window(&label) {
-                                    let _ = w.show();
-                                    let _ = w.unminimize();
-                                    if let Ok(hwnd) = w.hwnd() {
-                                        win::raise(hwnd, true);
-                                    }
-                                }
-                                let _ = app.emit_to(label.as_str(), "open-here", serde_json::json!({ "path": path, "select": select }));
-                            }
-                            // Kane tourne en arrière-plan, sans fenêtre : on en ouvre une
-                            None => show_path(&app, &path, select.as_deref()),
-                        }
+                        deliver_open_request(&app, &path, select.as_deref(), false);
                     }
-                    None if attempt > 25 => {
-                        pending.remove(&h); // dossier virtuel (Corbeille, Panneau de configuration…) : on laisse faire Windows
+                    None if attempt > 45 => {
+                        pending.remove(&h);
+                        if added_layered {
+                            win::uncloak_explorer_window(h, true);
+                        }
                     }
                     None => {}
                 }
@@ -1589,18 +1827,56 @@ fn start_explorer_guard(app: tauri::AppHandle) {
     });
 }
 
-/// Emplacement virtuel de l'Explorateur (« ::{GUID} ») que Kane sait afficher. Corbeille, Panneau de configuration,
-/// Réseau… restent à Windows.
-#[cfg(windows)]
+fn first_onedrive_dir() -> Option<PathBuf> {
+    for var in ["OneDriveConsumer", "OneDriveCommercial", "OneDrive"] {
+        if let Some(p) = std::env::var_os(var).map(PathBuf::from) {
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Emplacement virtuel de l'Explorateur (« ::{GUID} ») pris en charge par Kane.
 fn virtual_place(id: &str) -> Option<(String, Option<String>)> {
-    let guid = id.trim_start_matches("::").trim_matches(|c| c == '{' || c == '}').to_ascii_uppercase();
-    let path = match guid.as_str() {
-        "F874310E-B6B7-47DC-BC84-B9E6B38F5903" // Accueil
-        | "679F85CB-0220-4080-B29B-5540CC05AAB6" // Accès rapide (Windows 10)
+    let raw = id.trim_start_matches("shell:").trim_start_matches("::");
+    let head = raw.split('\\').next().unwrap_or(raw).trim_matches(|c| c == '{' || c == '}').to_ascii_uppercase();
+    let dir_str = |opt: Option<PathBuf>| opt.map(|p| p.to_string_lossy().into_owned());
+    let path = match head.as_str() {
+        "F874310E-B6B7-47DC-BC84-B9E6B38F5903" // Accueil Windows 11
+        | "679F85CB-0220-4080-B29B-5540CC05AAB6" // Accès rapide
         | "20D04FE0-3AEA-1069-A2D8-08002B30309D" // Ce PC
-        | "031E4825-7B94-4DC3-B131-E946B44C8DD5" => HOME_ARG.to_string(), // Bibliothèques
-        "E88865EA-0E1C-4E20-9AA6-EDCD0212C87C" => dirs::picture_dir()?.to_string_lossy().into_owned(), // Galerie
-        "645FF040-5081-101B-9F08-00AA002F954E" => "::trash".to_string(), // Corbeille (1.23.0 : affichée par Kane)
+        | "031E4825-7B94-4DC3-B131-E946B44C8DD5" // Bibliothèques
+        | "323CA680-C24D-4099-B94D-446DD2D7249E" => HOME_ARG.to_string(), // Favoris
+        "645FF040-5081-101B-9F08-00AA002F954E" => "::trash".to_string(), // Corbeille
+        "F02C1A0D-BE21-4350-88B0-7367FC96EF3C"
+        | "208D2C60-3AEA-1069-A2D7-08002B30309D" => "::network".to_string(), // Réseau
+        "E88865EA-0E1C-4E20-9AA6-EDCD0212C87C" // Galerie
+        | "24AD3AD4-A569-4530-98E1-AB02F9417AA8"
+        | "3ADD1653-EB32-4CB0-BBD7-DFA0ABB5ACCA"
+        | "A990AE9F-A03B-4E80-94BC-9912D7504104" => dir_str(dirs::picture_dir())?, // Images
+        "B4BFCC3A-DB2C-424C-B029-7FE99A87C641"
+        | "754AC886-DF64-4CBA-86B5-F7FBF4FBCEF5" => dir_str(dirs::desktop_dir())?, // Bureau
+        "088E3905-0323-4B02-9826-5D99428E115F"
+        | "374DE290-123F-4565-9164-39C4925E467B"
+        | "7D83EE9B-2244-4E70-B1F5-5393042AF1E4" => dir_str(dirs::download_dir())?, // Téléchargements
+        "D3162B92-9365-467A-956B-92703ACA08AF"
+        | "A8CDFF1C-4878-43BE-B5FD-F8091C1C60D0"
+        | "F42EE2D3-909F-4907-8871-6122FC0BF756"
+        | "F42EE2D3-909F-4907-8871-4C22FC0BF756"
+        | "7B0DB17D-9CD2-4A93-9733-46CC89022E7C" => dir_str(dirs::document_dir())?, // Documents
+        "3DFDF296-DBEC-4FB4-81D1-6A3438BCF4DE"
+        | "1CF1260C-4DD0-4EBB-811F-33C572699FDE"
+        | "A0C69A99-21C8-4671-8703-7934162FCF1D"
+        | "2112AB0A-C86A-4FFE-A368-0DE96E47012E" => dir_str(dirs::audio_dir())?, // Musique
+        "F86FA3AB-70D2-4FC7-9C99-FCBF05467F3A"
+        | "A0953C92-50DC-43BF-BE83-3742FED03C9C"
+        | "35286A68-3C57-41A1-BBB1-0EAE73D76C95"
+        | "491E922F-5643-4AF4-A7EB-4E7A138D8174" => dir_str(dirs::video_dir())?, // Vidéos
+        "59031A47-3F72-44A7-89C5-5595FE6B30EE" => dir_str(dirs::home_dir())?, // Dossier personnel
+        "018D5C66-4533-4307-9B53-224DE2ED1FE6"
+        | "04271989-C4D2-69E8-C57E-50B57234821A" => dir_str(first_onedrive_dir().or_else(dirs::home_dir))?, // OneDrive
         _ => return None,
     };
     Some((path, None))
@@ -1630,16 +1906,164 @@ async fn restart_app(app: tauri::AppHandle) {
 
 const HOME_ARG: &str = "::home";
 
-/// Dossier demandé sur la ligne de commande. Sans argument (Windows + E) : l'accueil.
-fn launch_arg(args: &[String]) -> Option<String> {
-    let a = args.iter().skip(1).find(|a| !a.starts_with("--"))?;
-    let a = a.trim().trim_matches('"');
-    // Emplacements spéciaux (« Ce PC », « Accueil »...) : accueil de Kane
-    if a.starts_with("::") || a.to_lowercase().starts_with("shell:") || a.is_empty() {
-        return Some(HOME_ARG.into());
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct LaunchRequest {
+    path: Option<String>,
+    select: Option<String>,
+    new_window: bool,
+}
+
+fn resolve_special_arg(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return HOME_ARG.into();
     }
-    let p = if a.len() == 2 && a.ends_with(':') { format!("{a}\\") } else { a.to_string() };
-    Some(p)
+    if let Some((vp, _)) = virtual_place(trimmed) {
+        return vp;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("shell:") {
+        let alias = rest.trim_start_matches(':').trim();
+        if let Some((vp, _)) = virtual_place(alias) {
+            return vp;
+        }
+        let dir_str = |opt: Option<PathBuf>| opt.map(|p| p.to_string_lossy().into_owned());
+        let mapped = match alias {
+            "recyclebinfolder" => Some("::trash".to_string()),
+            "networkplacesfolder" | "networkfolder" => Some("::network".to_string()),
+            "mycomputerfolder" | "home" | "quick access" => Some(HOME_ARG.to_string()),
+            "desktop" => dir_str(dirs::desktop_dir()),
+            "downloads" | "{374de290-123f-4565-9164-39c4925e467b}" => dir_str(dirs::download_dir()),
+            "personal" | "documents" => dir_str(dirs::document_dir()),
+            "my pictures" | "pictures" => dir_str(dirs::picture_dir()),
+            "my music" | "music" => dir_str(dirs::audio_dir()),
+            "my video" | "videos" => dir_str(dirs::video_dir()),
+            "profile" | "usersfilesfolder" => dir_str(dirs::home_dir()),
+            "screenshots" => dir_str(screenshots_dir()),
+            "appdata" => std::env::var("APPDATA").ok(),
+            "localappdata" => std::env::var("LOCALAPPDATA").ok(),
+            "startup" => std::env::var("APPDATA").ok().map(|a| format!(r"{a}\Microsoft\Windows\Start Menu\Programs\Startup")),
+            "sendto" => std::env::var("APPDATA").ok().map(|a| format!(r"{a}\Microsoft\Windows\SendTo")),
+            "recent" => std::env::var("APPDATA").ok().map(|a| format!(r"{a}\Microsoft\Windows\Recent")),
+            "temp" => Some(std::env::temp_dir().to_string_lossy().into_owned()),
+            _ => None,
+        };
+        return mapped.unwrap_or_else(|| HOME_ARG.to_string());
+    }
+    if trimmed.starts_with("::") {
+        return virtual_place(trimmed).map(|(p, _)| p).unwrap_or_else(|| HOME_ARG.to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("file:///").or_else(|| trimmed.strip_prefix("FILE:///")) {
+        let decoded = pct_decode(rest).replace('/', "\\");
+        return if decoded.len() == 2 && decoded.ends_with(':') { format!("{decoded}\\") } else { decoded };
+    }
+    let expanded = expand_path(trimmed.to_string());
+    if expanded.len() == 2 && expanded.ends_with(':') {
+        format!("{expanded}\\")
+    } else {
+        expanded
+    }
+}
+
+/// Analyse complète des arguments façon `explorer.exe` (`/select,"..."`, `/e,`, `/n,`, `--new-window`, fichier, dossier, `shell:`, `::{GUID}`).
+fn parse_launch_request(args: &[String]) -> LaunchRequest {
+    let mut req = LaunchRequest::default();
+    let mut select_next = false;
+    let mut target: Option<String> = None;
+
+    for raw in args.iter().skip(1) {
+        let a = raw.trim();
+        if a.is_empty() || a == "--background" || a.starts_with(RELAUNCH_ARG) {
+            continue;
+        }
+        if a == "--new-window" {
+            req.new_window = true;
+            continue;
+        }
+        if a.starts_with("--") {
+            continue;
+        }
+        if select_next {
+            let p = resolve_special_arg(a.trim_start_matches(','));
+            if p != HOME_ARG {
+                target = Some(p);
+                req.select = target.clone();
+            }
+            select_next = false;
+            continue;
+        }
+        // Options combinées d'explorer.exe : `/n,/select,"C:\a\b.txt"`, `/e,"C:\dossier"`, `/select,C:\a\b.txt`
+        let lower = a.to_ascii_lowercase();
+        if lower.starts_with('/') {
+            let mut rest = a;
+            while !rest.is_empty() {
+                let r_trim = rest.trim_start_matches([' ', ',']);
+                let rl = r_trim.to_ascii_lowercase();
+                if let Some(after) = rl.strip_prefix("/select") {
+                    let tail = &r_trim[(r_trim.len() - after.len())..].trim_start_matches([' ', ',']);
+                    if tail.is_empty() {
+                        select_next = true;
+                    } else {
+                        let p = resolve_special_arg(tail);
+                        if p != HOME_ARG {
+                            target = Some(p.clone());
+                            req.select = Some(p);
+                        }
+                    }
+                    break;
+                } else if rl == "/n" || rl.starts_with("/n,") || rl == "/newwindow" {
+                    req.new_window = true;
+                    rest = &r_trim[2.min(r_trim.len())..];
+                } else if rl == "/e" || rl.starts_with("/e,") {
+                    rest = &r_trim[2.min(r_trim.len())..];
+                } else if rl == "/separate" || rl.starts_with("/separate,") {
+                    rest = &r_trim[9.min(r_trim.len())..];
+                } else if let Some(after) = rl.strip_prefix("/root") {
+                    let tail = &r_trim[(r_trim.len() - after.len())..].trim_start_matches([' ', ',']);
+                    if !tail.is_empty() {
+                        target = Some(resolve_special_arg(tail));
+                    }
+                    break;
+                } else if !r_trim.starts_with('/') {
+                    if target.is_none() {
+                        target = Some(resolve_special_arg(r_trim));
+                    }
+                    break;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        if target.is_none() {
+            target = Some(resolve_special_arg(a));
+        }
+    }
+
+    if let Some(sel) = req.select.take() {
+        let p = Path::new(&sel);
+        if let Some(parent) = p.parent().filter(|par| !par.as_os_str().is_empty()) {
+            let par_s = parent.to_string_lossy().into_owned();
+            req.path = Some(if par_s.len() == 2 && par_s.ends_with(':') { format!("{par_s}\\") } else { par_s });
+            req.select = Some(sel);
+        } else {
+            req.path = Some(sel);
+        }
+    } else if let Some(t) = target {
+        // Si un fichier existant est passé à Kane Explorer, ouvrir son dossier parent en le sélectionnant
+        if !t.starts_with("::") && Path::new(&t).is_file() {
+            if let Some(parent) = Path::new(&t).parent().filter(|par| !par.as_os_str().is_empty()) {
+                let par_s = parent.to_string_lossy().into_owned();
+                req.path = Some(if par_s.len() == 2 && par_s.ends_with(':') { format!("{par_s}\\") } else { par_s });
+                req.select = Some(t);
+            } else {
+                req.path = Some(t);
+            }
+        } else {
+            req.path = Some(t);
+        }
+    }
+    req
 }
 
 #[derive(Default)]
@@ -1651,11 +2075,18 @@ fn launch_path(state: State<LaunchPath>) -> Option<String> {
     state.0.lock().ok()?.take()
 }
 
-/* ---------- Explorateur par défaut (Windows + E, ouverture des dossiers) ---------- */
+/* ---------- Explorateur par défaut (Windows + E, ouverture des dossiers et verbes explicites) ---------- */
 
 const VERB: &str = "KaneExplorer";
 // Clé utilisée par Windows + E et par l'icône de l'Explorateur dans la barre des tâches
 const WIN_E_KEY: &str = r"Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}";
+const EXPLICIT_DIR_VERBS: [(&str, bool); 5] = [
+    ("open", false),
+    ("explore", false),
+    ("opennewtab", false),
+    ("opennewwindow", true),
+    ("opennewprocess", true),
+];
 
 /// Kane est-il l'explorateur par défaut ?
 #[cfg(windows)]
@@ -1664,43 +2095,80 @@ async fn default_explorer_status() -> Result<bool, String> {
     blocking(|| win::reg_get(r"Software\Classes\Directory\shell", None).as_deref() == Some(VERB)).await
 }
 
+#[cfg(windows)]
+fn apply_default_explorer_reg(enable: bool) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(err)?.to_string_lossy().into_owned();
+    let exe_lower = exe.to_lowercase();
+    let e = |r: windows::core::Result<()>| r.map_err(|_| "Impossible d'écrire dans le registre".to_string());
+    for class in ["Directory", "Drive"] {
+        let shell = format!(r"Software\Classes\{class}\shell");
+        let verb = format!(r"{shell}\{VERB}");
+        if enable {
+            e(win::reg_set(&shell, None, VERB))?;
+            e(win::reg_set(&verb, None, "Ouvrir dans Kane Explorer"))?;
+            e(win::reg_set(&verb, Some("Icon"), &exe))?;
+            let cmd_key = format!(r"{verb}\command");
+            e(win::reg_set(&cmd_key, None, &format!("\"{exe}\" \"%1\"")))?;
+            e(win::reg_set(&cmd_key, Some("DelegateExecute"), ""))?;
+            // Verbes explicites (`ShellExecute("open" | "explore" | "opennewwindow"...)`) : sinon Windows hérite de
+            // `Folder\shell\...` (`DelegateExecute` -> `explorer.exe`), ce qui faisait apparaître l'Explorateur Windows.
+            for (vname, new_win) in EXPLICIT_DIR_VERBS {
+                let vcmd = format!(r"{shell}\{vname}\command");
+                let arg = if new_win { format!("\"{exe}\" --new-window \"%1\"") } else { format!("\"{exe}\" \"%1\"") };
+                e(win::reg_set(&vcmd, None, &arg))?;
+                e(win::reg_set(&vcmd, Some("DelegateExecute"), ""))?;
+            }
+        } else {
+            if win::reg_get(&shell, None).as_deref() == Some(VERB) {
+                win::reg_delete_value(&shell, None);
+            }
+            win::reg_delete_tree(&verb);
+            for (vname, _) in EXPLICIT_DIR_VERBS {
+                let vkey = format!(r"{shell}\{vname}");
+                let vcmd = format!(r"{vkey}\command");
+                if win::reg_get(&vcmd, None)
+                    .map(|val| val.to_lowercase().contains("kane-explorer") || val.to_lowercase().contains(&exe_lower))
+                    .unwrap_or(false)
+                {
+                    win::reg_delete_tree(&vkey);
+                }
+            }
+        }
+    }
+    if enable {
+        for sub in ["opennewwindow", "open"] {
+            let cmd_key = format!(r"{WIN_E_KEY}\shell\{sub}\command");
+            e(win::reg_set(&cmd_key, None, &format!("\"{exe}\" --new-window")))?;
+            e(win::reg_set(&cmd_key, Some("DelegateExecute"), ""))?;
+        }
+    } else {
+        win::reg_delete_tree(WIN_E_KEY);
+    }
+    Ok(())
+}
+
+/// Maintient à jour les verbes HKCU (`open`, `explore`, `Win+E`…) si Kane est déjà l'explorateur par défaut.
+#[cfg(windows)]
+fn sync_default_explorer_if_active() {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    if win::reg_get(r"Software\Classes\Directory\shell", None).as_deref() == Some(VERB) {
+        let _ = apply_default_explorer_reg(true);
+    }
+}
+
 /// Fait de Kane l'explorateur par défaut (ou rétablit l'Explorateur Windows). Sans droits administrateur.
 #[cfg(windows)]
 #[tauri::command]
 async fn set_default_explorer(enable: bool) -> Result<(), String> {
-    blocking(move || {
-        let exe = std::env::current_exe().map_err(err)?.to_string_lossy().into_owned();
-        let e = |r: windows::core::Result<()>| r.map_err(|_| "Impossible d'écrire dans le registre".to_string());
-        for class in ["Directory", "Drive"] {
-            let shell = format!(r"Software\Classes\{class}\shell");
-            let verb = format!(r"{shell}\{VERB}");
-            if enable {
-                e(win::reg_set(&shell, None, VERB))?;
-                e(win::reg_set(&verb, None, "Ouvrir dans Kane Explorer"))?;
-                e(win::reg_set(&verb, Some("Icon"), &exe))?;
-                e(win::reg_set(&format!(r"{verb}\command"), None, &format!("\"{exe}\" \"%1\"")))?;
-            } else {
-                if win::reg_get(&shell, None).as_deref() == Some(VERB) {
-                    win::reg_delete_value(&shell, None);
-                }
-                win::reg_delete_tree(&verb);
-            }
-        }
-        let cmd_key = format!(r"{WIN_E_KEY}\shell\opennewwindow\command");
-        if enable {
-            e(win::reg_set(&cmd_key, None, &format!("\"{exe}\"")))?;
-            e(win::reg_set(&cmd_key, Some("DelegateExecute"), ""))?;
-        } else {
-            win::reg_delete_tree(WIN_E_KEY);
-        }
-        Ok(())
-    })
-    .await?
+    blocking(move || apply_default_explorer_reg(enable)).await?
 }
 
 /// Ouvre un dossier dans l'Explorateur Windows d'origine (même si Kane est l'explorateur par défaut).
 #[tauri::command]
 async fn open_in_windows_explorer(path: String) -> Result<(), String> {
+    BYPASS_GUARD_UNTIL.store(now_ms() + 3000, std::sync::atomic::Ordering::Relaxed);
     blocking(move || -> Result<(), String> {
         let target = if path == HOME_ARG { "shell:MyComputerFolder".to_string() } else { path };
         std::process::Command::new("explorer.exe").arg(target).spawn().map(|_| ()).map_err(err)
@@ -1768,8 +2236,18 @@ async fn shell_menu(window: WebviewWindow, paths: Vec<String>) -> Result<(), Str
 
 #[cfg(windows)]
 #[tauri::command]
-async fn properties(window: WebviewWindow, paths: Vec<String>) -> Result<(), String> {
-    on_main(&window, move |_| win::properties(&paths)).await?.map_err(err)
+async fn properties(_window: WebviewWindow, paths: Vec<String>) -> Result<(), String> {
+    // Fil STA dédié : un lecteur lent, un partage réseau ou une extension Shell dans « Propriétés » ne fige jamais l'interface
+    blocking(move || {
+        std::thread::spawn(move || {
+            let _com = win::ComGuard::sta();
+            win::properties(&paths)
+        })
+        .join()
+        .map_err(|_| "Opération interrompue".to_string())?
+        .map_err(err)
+    })
+    .await?
 }
 
 #[cfg(windows)]
@@ -3089,14 +3567,15 @@ fn pct_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Cache RAM LRU (24 Mo) pour les miniatures Windows : retour instantané au défilement et au changement d'onglet.
+/// Cache RAM LRU (64 Mo) pour les miniatures Windows : réponse immédiate sans accès disque (`fs::metadata`)
+/// dès que l'estampille `v=` est fournie dans l'URL, avant même de passer par la file STA.
 #[cfg(windows)]
 mod thumb_cache {
     use std::collections::{HashMap, VecDeque};
     use std::sync::{Condvar, Mutex, OnceLock};
 
-    const MAX_BYTES: usize = 24 * 1024 * 1024;
-    type Key = (String, i32, u8, u64, u64);
+    const MAX_BYTES: usize = 64 * 1024 * 1024;
+    pub type Key = (String, i32, u8, u64);
 
     struct Cache {
         map: HashMap<Key, (Vec<u8>, &'static str, u64)>,
@@ -3111,11 +3590,14 @@ mod thumb_cache {
 
     pub fn get(k: &Key) -> Option<(Vec<u8>, &'static str)> {
         let mut c = cache().lock().ok()?;
-        c.tick += 1;
-        let t = c.tick;
-        let entry = c.map.get_mut(k)?;
-        entry.2 = t;
-        Some((entry.0.clone(), entry.1))
+        let next_tick = c.tick + 1;
+        let out = {
+            let entry = c.map.get_mut(k)?;
+            entry.2 = next_tick;
+            (entry.0.clone(), entry.1)
+        };
+        c.tick = next_tick;
+        Some(out)
     }
 
     pub fn put(k: Key, data: Vec<u8>, mime: &'static str) {
@@ -3141,7 +3623,7 @@ mod thumb_cache {
         }
     }
 
-    /// Pool dédié de 4 fils STA : ne sature jamais le pool `spawn_blocking` utilisé par `list_dir` / `paste`,
+    /// Pool dédié de 4 à 8 fils STA : ne sature jamais le pool `spawn_blocking` utilisé par `list_dir` / `paste`,
     /// et sert d'abord les requêtes les plus récentes (LIFO) lors d'un défilement rapide.
     struct Pool {
         queue: Mutex<VecDeque<(String, tauri::UriSchemeResponder)>>,
@@ -3152,7 +3634,8 @@ mod thumb_cache {
         static P: OnceLock<Pool> = OnceLock::new();
         P.get_or_init(|| {
             let p = Pool { queue: Mutex::new(VecDeque::new()), cv: Condvar::new() };
-            for _ in 0..4 {
+            let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(4, 8);
+            for _ in 0..workers {
                 std::thread::spawn(|| {
                     let _com = crate::win::ComGuard::sta();
                     let pool = pool();
@@ -3175,10 +3658,16 @@ mod thumb_cache {
     }
 
     pub fn submit(uri: String, responder: tauri::UriSchemeResponder) {
+        // Chemin ultra-rapide : si la miniature est déjà en RAM (avec `v=modified` dans l'URL), on répond sur-le-champ
+        // sans file d'attente ni appel `fs::metadata` sur le disque.
+        if let Some(hit) = crate::thumb_fast_ram_hit(&uri) {
+            responder.respond(hit);
+            return;
+        }
         let p = pool();
         let mut q = p.queue.lock().unwrap();
-        // Si une rafale de défilement dépasse 160 miniatures en attente, on répond 404 aux plus anciennes hors-écran
-        while q.len() >= 160 {
+        // Si une rafale de défilement dépasse 200 miniatures en attente, on répond 404 aux plus anciennes hors-écran
+        while q.len() >= 200 {
             if let Some((_, stale)) = q.pop_front() {
                 stale.respond(tauri::http::Response::builder().status(404).body(Vec::new()).unwrap());
             }
@@ -3188,28 +3677,50 @@ mod thumb_cache {
     }
 }
 
-/// Sert les miniatures Windows : http://thumb.localhost/<chemin encodé>?s=taille&m=t|i|c
 #[cfg(windows)]
-fn thumb_response(uri: &str) -> tauri::http::Response<Vec<u8>> {
+fn parse_thumb_uri(uri: &str) -> (String, i32, bool, bool, Option<u64>) {
     let rest = uri.splitn(4, '/').nth(3).unwrap_or("");
     let (p, query) = rest.split_once('?').unwrap_or((rest, ""));
     let path = pct_decode(p);
     let mut size = 128;
     let mut thumb_only = true;
     let mut cache_only = false;
+    let mut ver: Option<u64> = None;
     for kv in query.split('&') {
         match kv.split_once('=') {
             Some(("s", v)) => size = v.parse().unwrap_or(128).clamp(16, 1024),
             Some(("m", "i")) => thumb_only = false,
-            // Fichier OneDrive « en ligne uniquement » : miniature du cache, sans téléchargement
             Some(("m", "c")) => cache_only = true,
+            Some(("v", v)) => ver = v.parse::<u64>().ok().filter(|&n| n > 0),
             _ => {}
         }
     }
+    (path, size, thumb_only, cache_only, ver)
+}
+
+#[cfg(windows)]
+fn thumb_fast_ram_hit(uri: &str) -> Option<tauri::http::Response<Vec<u8>>> {
+    let (path, size, thumb_only, cache_only, ver) = parse_thumb_uri(uri);
+    let mt = ver?;
+    let mode_bits = (thumb_only as u8) | ((cache_only as u8) << 1);
+    let key = (path.to_lowercase(), size, mode_bits, mt);
+    let (bytes, mime) = thumb_cache::get(&key)?;
+    tauri::http::Response::builder()
+        .header("Access-Control-Allow-Origin", "*")
+        .header("Content-Type", mime)
+        .header("Cache-Control", "max-age=86400")
+        .body(bytes)
+        .ok()
+}
+
+/// Sert les miniatures Windows : http://thumb.localhost/<chemin encodé>?s=taille&m=t|i|c&v=modified
+#[cfg(windows)]
+fn thumb_response(uri: &str) -> tauri::http::Response<Vec<u8>> {
+    let (path, size, thumb_only, cache_only, ver) = parse_thumb_uri(uri);
     let builder = tauri::http::Response::builder().header("Access-Control-Allow-Origin", "*");
     let mode_bits = (thumb_only as u8) | ((cache_only as u8) << 1);
-    let stamp = fs::metadata(&path).ok().map(|m| (millis(m.modified()), m.len()));
-    let key = stamp.map(|(mt, sz)| (path.to_lowercase(), size, mode_bits, mt, sz));
+    let mt = ver.or_else(|| fs::metadata(&path).ok().map(|m| millis(m.modified())));
+    let key = mt.map(|m| (path.to_lowercase(), size, mode_bits, m));
     if let Some(ref k) = key {
         if let Some((bytes, mime)) = thumb_cache::get(k) {
             return builder
@@ -3243,23 +3754,27 @@ pub fn run() {
     if let Some(pid) = args.iter().find_map(|a| a.strip_prefix(RELAUNCH_ARG)).and_then(|p| p.parse::<u32>().ok()) {
         win::wait_process_exit(pid, 10_000);
     }
+    let initial_req = parse_launch_request(&args);
+    let initial_select = initial_req.select.clone();
     let context = tauri::generate_context!();
     // Deux lancements simultanés (démarrage de Windows, Windows + E, gardien) : un seul Kane, toujours (1.26.1)
     #[cfg(windows)]
     win::single_instance_gate(&context.config().identifier);
     tauri::Builder::default()
         // Une seule instance : un nouveau lancement (Windows + E, dossier ouvert ailleurs)
-        // ouvre une nouvelle fenêtre dans le Kane déjà lancé, comme l'Explorateur.
+        // ouvre un onglet ou réveille instantanément la fenêtre principale dans le Kane déjà lancé.
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             if argv.iter().any(|a| a == "--background") {
                 return; // deuxième lancement « en arrière-plan » (Windows + clé Run) : rien à ouvrir
             }
-            let path = launch_arg(&argv).unwrap_or_else(|| HOME_ARG.into());
+            let req = parse_launch_request(&argv);
+            let path = req.path.unwrap_or_else(|| HOME_ARG.into());
+            let force_new = req.new_window || (path == HOME_ARG && req.select.is_none());
             let app = app.clone();
-            std::thread::spawn(move || show_path(&app, &path, None));
+            std::thread::spawn(move || deliver_open_request(&app, &path, req.select.as_deref(), force_new));
         }))
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(LaunchPath(Mutex::new(launch_arg(&args).filter(|p| p != HOME_ARG))))
+        .manage(LaunchPath(Mutex::new(initial_req.path.filter(|p| p != HOME_ARG))))
         .manage(WatchState::default())
         .manage(extras::SizeCache::default())
         .register_asynchronous_uri_scheme_protocol("thumb", |_ctx, request, responder| {
@@ -3269,7 +3784,7 @@ pub fn run() {
             #[cfg(not(windows))]
             tauri::async_runtime::spawn_blocking(move || responder.respond(thumb_response(&uri)));
         })
-        .setup(|app| {
+        .setup(move |app| {
             // 7-Zip intégré (ressources) ; extractions temporaires inutilisées depuis 24 h effacées
             archive::init(app.path().resource_dir().ok());
             // Journal des jeux (classement des enregistrements par jeu), seulement s'il a été activé
@@ -3301,15 +3816,19 @@ pub fn run() {
             {
                 let guard = win::reg_get(SETTINGS_KEY, Some("GuardExplorer")).map(|v| v != "0").unwrap_or(true);
                 GUARD_ON.store(guard, std::sync::atomic::Ordering::Relaxed);
+                win::CLOAK_EXPLORER.store(guard, std::sync::atomic::Ordering::Relaxed);
                 start_explorer_guard(app.handle().clone());
-                std::thread::spawn(fix_uninstall_entry);
+                std::thread::spawn(|| {
+                    fix_uninstall_entry();
+                    sync_default_explorer_if_active();
+                });
             }
             if background {
                 // Lancé avec Windows : aucune fenêtre, mode économe ; tout le reste démarre à la première fenêtre
                 #[cfg(windows)]
                 win::eco_mode(true);
             } else {
-                ensure_main_window(app.handle(), None, None)?;
+                ensure_main_window(app.handle(), None, initial_select.clone())?;
             }
             Ok(())
         })
@@ -3323,10 +3842,33 @@ pub fn run() {
                     let app = window.app_handle().clone();
                     std::thread::spawn(move || {
                         std::thread::sleep(std::time::Duration::from_millis(150));
-                        if !app.webview_windows().values().any(|w| w.is_focused().unwrap_or(false)) {
+                        if !app.webview_windows().values().any(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false)) {
                             win::hotkeys_active(false);
                         }
                     });
+                }
+            }
+            // Mode arrière-plan : fermer la fenêtre principale la gare en mémoire (invisible, aperçus/surveillances coupés)
+            // pour que Windows + E et l'ouverture des dossiers réaffichent Kane en moins de 10 ms.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main"
+                    && BACKGROUND_ON.load(std::sync::atomic::Ordering::Relaxed)
+                    && !FORCE_EXIT.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    api.prevent_close();
+                    #[cfg(windows)]
+                    {
+                        let _ = win::native_preview_close();
+                        win::hotkeys_active(false);
+                    }
+                    let _ = window.hide();
+                    if let Ok(mut map) = window.state::<WatchState>().0.lock() {
+                        let prefix = format!("{}#", window.label());
+                        map.retain(|k, _| k != window.label() && !k.starts_with(&prefix));
+                    }
+                    let _ = window.emit("window-parked", ());
+                    schedule_idle(window.app_handle().clone());
+                    return;
                 }
             }
             // Fenêtre fermée : on arrête sa surveillance de dossier, l'aperçu natif et les hooks obsolètes
@@ -3352,6 +3894,7 @@ pub fn run() {
             debug_block_main,
             startup_log,
             restart_app,
+            quit_app,
             explorer_guard,
             background_status,
             set_background,
@@ -3513,9 +4056,12 @@ pub fn run() {
         .build(context)
         .expect("erreur au lancement de Kane Explorer")
         .run(|_app, event| {
-            // Mode arrière-plan : fermer la dernière fenêtre ne ferme pas Kane (il reste prêt à remplacer l'Explorateur)
+            // Mode arrière-plan : fermer la dernière fenêtre ne ferme pas Kane (sauf « Quitter complètement Kane »)
             if let tauri::RunEvent::ExitRequested { api, code, .. } = &event {
-                if code.is_none() && BACKGROUND_ON.load(std::sync::atomic::Ordering::Relaxed) {
+                if code.is_none()
+                    && BACKGROUND_ON.load(std::sync::atomic::Ordering::Relaxed)
+                    && !FORCE_EXIT.load(std::sync::atomic::Ordering::SeqCst)
+                {
                     api.prevent_exit();
                 }
             }
@@ -3581,5 +4127,62 @@ mod paste_tests {
         let decoded = image::load_from_memory_with_format(&rebuilt, image::ImageFormat::Bmp).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (2, 2));
         assert!(win::dib_to_bmp(&[0u8; 10]).is_none());
+    }
+
+    #[test]
+    fn analyse_arguments_explorateur() {
+        let s = |list: &[&str]| list.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_launch_request(&s(&["kane"])), LaunchRequest { path: None, select: None, new_window: false });
+        assert_eq!(parse_launch_request(&s(&["kane", "--new-window"])), LaunchRequest { path: None, select: None, new_window: true });
+        assert_eq!(
+            parse_launch_request(&s(&["kane", "--new-window", "D:\\Posts"])),
+            LaunchRequest { path: Some("D:\\Posts".into()), select: None, new_window: true }
+        );
+        assert_eq!(
+            parse_launch_request(&s(&["kane", "/select,C:\\Images\\photo.png"])),
+            LaunchRequest { path: Some("C:\\Images".into()), select: Some("C:\\Images\\photo.png".into()), new_window: false }
+        );
+        assert_eq!(
+            parse_launch_request(&s(&["kane", "/n,/select,\"D:\\Tests\\a b.txt\""])),
+            LaunchRequest { path: Some("D:\\Tests".into()), select: Some("D:\\Tests\\a b.txt".into()), new_window: true }
+        );
+        assert_eq!(
+            parse_launch_request(&s(&["kane", "/e,C:"])),
+            LaunchRequest { path: Some("C:\\".into()), select: None, new_window: false }
+        );
+        assert_eq!(
+            parse_launch_request(&s(&["kane", "shell:RecycleBinFolder"])),
+            LaunchRequest { path: Some("::trash".into()), select: None, new_window: false }
+        );
+        assert_eq!(
+            parse_launch_request(&s(&["kane", "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}"])),
+            LaunchRequest { path: Some("::network".into()), select: None, new_window: false }
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn list_dir_win32_et_cache_miniatures() {
+        let base = std::env::temp_dir().join(format!("kane-fastdir-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("SousDossier")).unwrap();
+        let file = base.join("exemple.txt");
+        fs::write(&file, b"bonjour kane").unwrap();
+
+        let entries = list_dir_sync(&base.to_string_lossy()).unwrap();
+        assert_eq!(entries.len(), 2);
+        let d = entries.iter().find(|e| e.name == "SousDossier").expect("dossier trouvé");
+        let f = entries.iter().find(|e| e.name == "exemple.txt").expect("fichier trouvé");
+        assert!(d.is_dir && d.size == 0);
+        assert!(!f.is_dir && f.size == 12 && f.modified > 0);
+
+        // Réponse immédiate du cache RAM sans appel disque (même pour un chemin fictif)
+        let fake_key = ("c:\\inexistant\\img.jpg".to_string(), 128, 1u8, 123456789u64);
+        thumb_cache::put(fake_key, vec![1, 2, 3, 4], "image/jpeg");
+        let resp = thumb_fast_ram_hit("http://thumb.localhost/C%3A%5Cinexistant%5Cimg.jpg?s=128&m=t&v=123456789")
+            .expect("réponse immédiate en RAM");
+        assert_eq!(resp.body(), &vec![1, 2, 3, 4]);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

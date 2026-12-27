@@ -112,9 +112,23 @@ function tagMenu(paths) {
 
 /* ---------------- Après chargement d'un dossier ---------------- */
 
+/** Met à jour sur place uniquement les lignes/tuiles de sous-dossiers ayant reçu un badge (Git, projet, Wallpaper Engine),
+ *  sans jamais reconstruire tout `#vwin` (les miniatures d'images et de vidéos visibles ne clignotent plus). */
+function paintSubdirBadges() {
+  const vwin = paneEl('vwin');
+  if (!vwin || !tab?.sub?.size) return;
+  for (const el of [...vwin.querySelectorAll('.item.dir[data-i]')]) {
+    const i = +el.dataset.i;
+    const e = tab.items[i];
+    if (!e || !tab.sub.has(lc(e.path))) continue;
+    el.outerHTML = itemHtml(e, i);
+  }
+}
+
 /** Infos complémentaires : badges des sous-dossiers, projet / Git du dossier, prompts. */
 function afterLoad(t, isRefresh = false) {
   if (t === tab) publishWindow();
+  clearTimeout(t._promptTimer);
   if (!isRefresh) { t.info = null; t.git = null; }
   t.prompts = null;
   t.promptsRaw = null;
@@ -126,24 +140,31 @@ function afterLoad(t, isRefresh = false) {
   if (t.entries.some((e) => e.is_dir)) {
     invoke('scan_subdirs', { dir: path }).then((list) => {
       if (!still()) return;
-      t.sub = new Map(list.map((d) => [lc(d.path), d]));
-      if (t === tab) { renderWindow(true); previewKey = ''; schedulePreview(); }
+      const map = new Map(list.map((d) => [lc(d.path), d]));
+      t.sub = map;
+      if (typeof updateDirCacheField === 'function') updateDirCacheField(path, { sub: map });
+      if (t === tab && list.length) { paintSubdirBadges(); previewKey = ''; schedulePreview(); }
     }).catch(() => {});
   } else t.sub = null;
   invoke('dir_info', { path }).then((info) => {
     if (!still()) return;
     t.info = info;
+    if (typeof updateDirCacheField === 'function') updateDirCacheField(path, { info });
     if (t === tab) renderStatusExtra();
     if (info.git_branch && kTools.git) {
       invoke('git_status', { path }).then((g) => {
         if (!still()) return;
         t.git = g;
+        if (typeof updateDirCacheField === 'function') updateDirCacheField(path, { git: g });
         if (t === tab) renderStatusExtra();
       }).catch(() => {});
     }
   }).catch(() => {});
   if (parseFilter(t.filter).mode === 'prompt') loadPrompts(t);
-  else if (wantsAiScan(t)) loadPrompts(t, true);
+  else if (wantsAiScan(t)) {
+    // Laisse la priorité disque aux miniatures visibles pendant les premières 130 ms
+    t._promptTimer = setTimeout(() => { if (still()) loadPrompts(t, true); }, 130);
+  }
   if (t === tab) renderAiBar();
 }
 
@@ -227,6 +248,7 @@ function loadPrompts(t, silent = false) {
     t.prompts = m;
     t.promptsRaw = obj;
     t.aiFacets = null;
+    if (typeof updateDirCacheField === 'function') updateDirCacheField(path, { prompts: m, promptsRaw: obj, aiFacets: null });
     if (t !== tab) return;
     // (regroupement par seed / prompt / modèle : groups.js attend ces paramètres pour afficher ses groupes)
     if (!silent || parseFilter(t.filter).mode === 'prompt' || ['seed', 'prompt', 'model'].includes(groupMode(t))) { const top = els.content.scrollTop; render(); els.content.scrollTop = top; renderWindow(true); }
@@ -1951,6 +1973,7 @@ document.querySelector('.sidebar .brand').addEventListener('click', async () => 
     { label: '<b>Dépannage</b>', disabled: true },
     { label: 'Débloquer l’affichage', kbd: 'Ctrl+Maj+F5', run: unstick },
     { label: 'Redémarrer Kane', kbd: 'Ctrl+Maj+F12', run: restartKane },
+    { label: 'Quitter complètement Kane', run: () => { try { if (isMainWindow) saveTabs(); } catch {} invoke('quit_app').catch(() => {}); } },
     { label: 'Journal de démarrage', run: () => invoke('startup_log').then((path) => invoke('open_path', { path })).catch((err) => toast(cleanError(err), 'error')) },
     '-',
     { label: '<b>Carte réseau</b>', disabled: true },
@@ -2205,15 +2228,66 @@ document.addEventListener('keydown', (ev) => {
 
 /* ---------------- Démarrage ---------------- */
 
-/* Un autre programme a ouvert une fenêtre de l'Explorateur Windows : Kane l'a fermée et ouvre le même dossier ici (voir start_explorer_guard) */
+async function handleExternalOpen(path, select, allowNewWindowPref = true) {
+  if (!path) return;
+  if (allowNewWindowPref && prefs.openFolders === 'window' && !select && tabs.length && !(tabs.length === 1 && tab?.path === HOME)) {
+    winCall('new_window', { path });
+    return;
+  }
+  const same = tabs.find((t) => (path === HOME ? t.path === HOME : t.path !== HOME && samePath(t.path, path)));
+  if (same) {
+    if (same === tab) { if (path !== HOME) await refresh(); }
+    else await switchTab(same);
+  } else if (tabs.length === 1 && tab?.path === HOME && path !== HOME) {
+    await navigate(path);
+  } else {
+    await newTab(path);
+  }
+  if (select) {
+    selectPath(select);
+    requestAnimationFrame(() => selectPath(select));
+  }
+  els.content.focus({ preventScroll: true });
+}
+
+/* Un autre programme a ouvert un dossier ou une fenêtre de l'Explorateur Windows : repris aussitôt dans Kane */
 window.__TAURI__.event.listen('open-here', async (ev) => {
   const { path, select } = ev.payload || {};
-  if (!path) return;
-  // Même dossier déjà ouvert dans un onglet (« Afficher dans le dossier » répété) : on y retourne au lieu d'en ouvrir un de plus
-  const same = tabs.find((t) => t.path !== HOME && samePath(t.path, path));
-  if (same) { if (same === tab) await refresh(); else await switchTab(same); }
-  else await newTab(path);
-  if (select) setTimeout(() => selectPath(select), 350);
+  await handleExternalOpen(path, select, true);
+});
+
+/* Fenêtre principale garée en arrière-plan (fermeture en mode arrière-plan) : libère aperçus et fichiers verrouillés */
+window.__TAURI__.event.listen('window-parked', () => {
+  try {
+    hideMenu();
+    if (!modal.hidden) closeModal(false);
+    if (typeof closeViewer === 'function' && !viewerEl.hidden) closeViewer();
+    releaseHandles();
+    if (isMainWindow) saveTabs();
+    localStorage.removeItem(WIN_KEY + myLabel);
+  } catch { /* ignoré */ }
+});
+
+/* Réveil instantané (< 10 ms) de la fenêtre principale depuis l'arrière-plan (Windows + E, ouverture de dossier…) */
+window.__TAURI__.event.listen('window-reopen', async (ev) => {
+  const { path, select } = ev.payload || {};
+  loadSidebar({ wait: false }).catch(() => {});
+  watchCurrent();
+  if (typeof watchOther === 'function') watchOther();
+  publishWindow();
+  const isWinE = (!path || path === HOME) && !select;
+  if (isWinE) {
+    if (prefs.startup === 'home') {
+      await handleExternalOpen(HOME, null, false);
+    } else if (prefs.startup === 'custom' && prefs.startPath) {
+      await handleExternalOpen(prefs.startPath, null, false);
+    } else {
+      await refresh();
+      els.content.focus({ preventScroll: true });
+    }
+    return;
+  }
+  await handleExternalOpen(path, select, false);
 });
 
 /* ----- Progression des copies et déplacements (moteur de Kane, plus la fenêtre de Windows) ----- */

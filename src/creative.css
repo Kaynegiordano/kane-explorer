@@ -193,29 +193,26 @@ body.no-anim .cmp-img img { transition: none; }
 @keyframes kToast { from { opacity: 0; transform: translateY(10px) scale(.97); } to { opacity: 1; transform: none; } }
 @keyframes kBar { from { transform: scaleY(.2); opacity: 0; } to { transform: none; opacity: 1; } }
 
-/* Retours au survol / à la sélection */
-.nav-item, .item, .card, .tab, .icon-btn, .act, .crumb, .btn { transition: background-color .14s ease, color .14s ease, box-shadow .14s ease, opacity .14s ease, transform .14s var(--ease); }
-.item:active, .nav-item:active, .card:active { transform: scale(.985); }
-.card:active { transform: scale(.985); }
-.nav-item.active::before { content: ""; position: absolute; left: 0; top: 7px; bottom: 7px; width: 3px; border-radius: 2px; background: var(--accent); animation: kBar .22s var(--ease); }
+/* Retours au survol / à la sélection : ultra-réactifs sans forcer de recalcul géométrique sur les lignes virtualisées */
+.nav-item, .card, .tab, .icon-btn, .act, .crumb, .btn { transition: background-color .11s ease, color .11s ease, box-shadow .11s ease, opacity .11s ease, transform .12s var(--ease); }
+.item { transition: background-color .07s ease, box-shadow .07s ease, opacity .1s ease; }
+.nav-item:active, .card:active { transform: scale(.985); }
+.nav-item.active::before { content: ""; position: absolute; left: 0; top: 7px; bottom: 7px; width: 3px; border-radius: 2px; background: var(--accent); animation: kBar .18s var(--ease); }
 
-/* Apparition d'un dossier, de l'accueil, des menus, des fenêtres, des notifications, des onglets */
-.vwin.enter > .item { animation: kIn .24s var(--ease) both; }
-.vwin.enter > .item:nth-child(2) { animation-delay: 12ms; }
-.vwin.enter > .item:nth-child(3) { animation-delay: 24ms; }
-.vwin.enter > .item:nth-child(4) { animation-delay: 36ms; }
-.vwin.enter > .item:nth-child(5) { animation-delay: 48ms; }
-.vwin.enter > .item:nth-child(6) { animation-delay: 60ms; }
-.vwin.enter > .item:nth-child(7) { animation-delay: 72ms; }
-.vwin.enter > .item:nth-child(8) { animation-delay: 84ms; }
-.vwin.enter > .item:nth-child(9) { animation-delay: 96ms; }
-.vwin.enter > .item:nth-child(10) { animation-delay: 108ms; }
-.vwin.enter > .item:nth-child(n+11) { animation-delay: 120ms; }
-.home .card { animation: kIn .26s var(--ease) both; }
-.home .card:nth-child(2) { animation-delay: 30ms; }
-.home .card:nth-child(3) { animation-delay: 60ms; }
-.home .card:nth-child(4) { animation-delay: 90ms; }
-.home .card:nth-child(n+5) { animation-delay: 120ms; }
+/* Apparition nerveuse d'un dossier, de l'accueil, des menus, des fenêtres, des notifications, des onglets */
+.vwin.enter > .item { animation: kIn .14s var(--ease) both; }
+.vwin.enter > .item:nth-child(2) { animation-delay: 6ms; }
+.vwin.enter > .item:nth-child(3) { animation-delay: 12ms; }
+.vwin.enter > .item:nth-child(4) { animation-delay: 18ms; }
+.vwin.enter > .item:nth-child(5) { animation-delay: 24ms; }
+.vwin.enter > .item:nth-child(6) { animation-delay: 30ms; }
+.vwin.enter > .item:nth-child(7) { animation-delay: 36ms; }
+.vwin.enter > .item:nth-child(8) { animation-delay: 42ms; }
+.vwin.enter > .item:nth-child(n+9) { animation-delay: 48ms; }
+.home .card { animation: kIn .18s var(--ease) both; }
+.home .card:nth-child(2) { animation-delay: 18ms; }
+.home .card:nth-child(3) { animation-delay: 36ms; }
+.home .card:nth-child(n+4) { animation-delay: 54ms; }
 .menu:not([hidden]) { animation: kPop .14s var(--ease); transform-origin: top left; }
 .modal-backdrop:not([hidden]) { animation: kFade .16s ease; }
 .modal-backdrop:not([hidden]) .modal { animation: kPop .2s var(--ease); }

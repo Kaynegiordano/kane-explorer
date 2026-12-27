@@ -24,8 +24,9 @@ pub(crate) struct ComGuard(bool);
 
 impl ComGuard {
     pub(crate) fn init(coinit: windows::Win32::System::Com::COINIT) -> Self {
-        let ok = unsafe { windows::Win32::System::Com::CoInitializeEx(None, coinit).is_ok() };
-        Self(ok)
+        let hr = unsafe { windows::Win32::System::Com::CoInitializeEx(None, coinit) };
+        // S_OK (0) ou S_FALSE (1) : ce fil doit appeler CoUninitialize ; RPC_E_CHANGED_MODE : déjà initialisé autrement.
+        Self(hr.is_ok())
     }
     pub(crate) fn mta() -> Self {
         Self::init(windows::Win32::System::Com::COINIT_MULTITHREADED)
@@ -726,12 +727,45 @@ fn url_to_path(url: &str) -> Option<String> {
     }
 }
 
+/// Masquage instantané (alpha = 0) des nouvelles fenêtres de l'Explorateur pendant leur reprise par Kane :
+/// évite tout flash blanc/sombre à l'écran tout en laissant `explorer.exe` terminer sa navigation COM (`IShellWindows`).
+pub static CLOAK_EXPLORER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Rend une fenêtre de l'Explorateur totalement transparente sans la cacher au sens Win32 (`IsWindowVisible` reste vrai).
+/// Renvoie `true` si `WS_EX_LAYERED` a été ajouté par Kane (pour pouvoir l'annuler proprement sur le Panneau de configuration).
+pub fn cloak_explorer_window(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::COLORREF;
+    let h = HWND(hwnd as *mut _);
+    unsafe {
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        let added = (ex & WS_EX_LAYERED.0 as isize) == 0;
+        if added {
+            let _ = SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+        }
+        let _ = SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA);
+        added
+    }
+}
+
+/// Rétablit l'opacité normale d'une fenêtre laissée à Windows (ex. Panneau de configuration).
+pub fn uncloak_explorer_window(hwnd: isize, added_layered: bool) {
+    use windows::Win32::Foundation::COLORREF;
+    let h = HWND(hwnd as *mut _);
+    unsafe {
+        let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+        if added_layered {
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+            let _ = SetWindowLongPtrW(h, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as isize));
+        }
+    }
+}
+
 /// Prévient (sans aucune boucle d'attente : zéro CPU au repos) quand une fenêtre de l'Explorateur Windows apparaît :
 /// crochet d'évènement `EVENT_OBJECT_SHOW` sur un fil dédié. Le fil ne se réveille que pour une vraie fenêtre « CabinetWClass ».
-pub fn watch_explorer_windows(tx: std::sync::mpsc::Sender<isize>) {
+pub fn watch_explorer_windows(tx: std::sync::mpsc::Sender<(isize, bool)>) {
     use std::sync::{Mutex, OnceLock};
     use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
-    static TX: OnceLock<Mutex<std::sync::mpsc::Sender<isize>>> = OnceLock::new();
+    static TX: OnceLock<Mutex<std::sync::mpsc::Sender<(isize, bool)>>> = OnceLock::new();
     unsafe extern "system" fn on_show(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
         if event != 0x8002 || id_object != 0 || id_child != 0 || hwnd.0.is_null() {
             return; // EVENT_OBJECT_SHOW, objet « fenêtre » seulement
@@ -739,8 +773,14 @@ pub fn watch_explorer_windows(tx: std::sync::mpsc::Sender<isize>) {
         let mut buf = [0u16; 32];
         let n = GetClassNameW(hwnd, &mut buf) as usize;
         if String::from_utf16_lossy(&buf[..n]) == "CabinetWClass" {
+            let raw = hwnd.0 as isize;
+            let added_layered = if CLOAK_EXPLORER.load(std::sync::atomic::Ordering::Relaxed) {
+                cloak_explorer_window(raw)
+            } else {
+                false
+            };
             if let Some(tx) = TX.get().and_then(|m| m.lock().ok()) {
-                let _ = tx.send(hwnd.0 as isize);
+                let _ = tx.send((raw, added_layered));
             }
         }
     }
@@ -798,6 +838,20 @@ pub fn explorer_location(hwnd: isize) -> Option<(String, Option<String>)> {
             let selected = (|| {
                 let doc = wb.Document().ok()?;
                 let view: IShellFolderViewDual = doc.cast().ok()?;
+                // Priorité à SelectedItems() (« Afficher dans le dossier » / `/select,`) : FocusedItem() pointe souvent
+                // sur le 1er élément même sans sélection demandée.
+                if let Ok(items) = view.SelectedItems() {
+                    if items.Count().unwrap_or(0) > 0 {
+                        if let Ok(item) = items.Item(&windows::Win32::System::Variant::VARIANT::from(0i32)) {
+                            if let Ok(p) = item.Path() {
+                                let s = p.to_string();
+                                if !s.is_empty() && !s.starts_with("::") {
+                                    return Some(s);
+                                }
+                            }
+                        }
+                    }
+                }
                 let item = view.FocusedItem().ok()?;
                 let p = item.Path().ok()?.to_string();
                 (!p.is_empty() && !p.starts_with("::")).then_some(p)
@@ -883,13 +937,14 @@ pub fn thumbnail_encoded(path: &str, size: i32, thumb_only: bool, cache_only: bo
         if cache_only {
             flags |= SIIGBF_THUMBNAILONLY | SIIGBF_INCACHEONLY;
         }
-        // Windows répond parfois « pas encore prêt » (E_PENDING) : on réessaie brièvement
+        // Windows répond parfois « pas encore prêt » (E_PENDING) : réessai progressif court pour ne pas bloquer le pool
         let mut attempt = 0;
         let hbmp = loop {
             match factory.GetImage(SIZE { cx: size, cy: size }, flags) {
-                Err(e) if e.code() == windows::core::HRESULT(0x8000000A_u32 as i32) && attempt < 20 => {
+                Err(e) if e.code() == windows::core::HRESULT(0x8000000A_u32 as i32) && attempt < 18 => {
                     attempt += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    let wait = if attempt <= 4 { 12 } else if attempt <= 10 { 25 } else { 40 };
+                    std::thread::sleep(std::time::Duration::from_millis(wait));
                 }
                 r => break r?,
             }

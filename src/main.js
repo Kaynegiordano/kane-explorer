@@ -28,7 +28,7 @@ let TILE_W = 112;   // tuiles : suivent la taille d'icône (voir applyIconSize)
 let TILE_H = 128;
 let TILE_ICON = 64;
 const GAP = 6;
-const OVERSCAN = 6;
+const OVERSCAN = 8;
 
 const $ = (id) => document.getElementById(id);
 /** Élément de la zone des fichiers active (#vbody, #vwin) : avec le double panneau, chaque panneau a les siens (dual.js). */
@@ -142,10 +142,75 @@ let tab = null; // onglet actif
 function makeTab(path) {
   return {
     id: nextTabId++, path, entries: [], items: [], loaded: path === HOME,
-    history: [path], hIndex: 0, selected: new Set(), anchor: -1, focus: -1,
+    history: [path], hState: [null], hIndex: 0, selected: new Set(), anchor: -1, focus: -1,
     filter: '', scroll: 0, loadId: 0,
   };
 }
+
+/* ----- Cache mémoire LRU des dossiers locaux & préchargement au survol (navigation 0 ms) ----- */
+
+const DIR_CACHE_MAX = 45;
+const dirCache = new Map(); // clé normalisée -> { entries, sig, sub, info, git, prompts, promptsRaw, aiFacets, at }
+const isLocalCacheable = (p) => typeof p === 'string' && /^[A-Za-z]:\\/.test(p) && !p.includes('::');
+function dirCacheKey(p) {
+  const norm = String(p || '').replace(/\//g, '\\');
+  const trimmed = norm.replace(/\\+$/, '');
+  return (/^[A-Za-z]:$/.test(trimmed) ? trimmed + '\\' : trimmed).toLowerCase();
+}
+function getDirCache(p) {
+  if (!isLocalCacheable(p)) return null;
+  const k = dirCacheKey(p);
+  const hit = dirCache.get(k);
+  if (!hit) return null;
+  dirCache.delete(k);
+  dirCache.set(k, hit);
+  return hit;
+}
+function putDirCache(p, patch) {
+  if (!isLocalCacheable(p)) return;
+  const k = dirCacheKey(p);
+  const prev = dirCache.get(k) || {};
+  dirCache.delete(k);
+  dirCache.set(k, { ...prev, ...patch, at: Date.now() });
+  if (dirCache.size > DIR_CACHE_MAX) dirCache.delete(dirCache.keys().next().value);
+}
+function updateDirCacheField(p, patch) {
+  if (!isLocalCacheable(p)) return;
+  const k = dirCacheKey(p);
+  const prev = dirCache.get(k);
+  if (prev) Object.assign(prev, patch);
+}
+
+let prefetchTimer = 0;
+let prefetchInFlight = false;
+function prefetchDir(path) {
+  if (!isLocalCacheable(path) || prefetchInFlight || (tab && samePath(path, tab.path))) return;
+  const hit = dirCache.get(dirCacheKey(path));
+  if (hit && Date.now() - hit.at < 8000) return;
+  prefetchInFlight = true;
+  rawInvoke('list_dir', { path })
+    .then((raw) => {
+      if (!Array.isArray(raw)) return;
+      const entries = prepare(raw);
+      putDirCache(path, { entries, sig: entrySignature(entries) });
+    })
+    .catch(() => {})
+    .finally(() => { prefetchInFlight = false; });
+}
+
+document.addEventListener('mouseover', (ev) => {
+  clearTimeout(prefetchTimer);
+  const node = ev.target.closest?.('.nav-item[data-path], .crumb[data-path], .card[data-path], .item.dir[data-i]');
+  if (!node || node.dataset.file) return;
+  let targetPath = node.dataset.path || '';
+  if (!targetPath && node.classList.contains('item') && tab?.items) {
+    const entry = tab.items[+node.dataset.i];
+    if (entry?.is_dir && !entry.virtual) targetPath = entry.path;
+  }
+  if (!isLocalCacheable(targetPath)) return;
+  prefetchTimer = setTimeout(() => prefetchDir(targetPath), 65);
+}, { passive: true });
+document.addEventListener('pointerdown', () => clearTimeout(prefetchTimer), { passive: true });
 
 /* ---------------- Utilitaires ---------------- */
 
@@ -276,17 +341,126 @@ const CLOSE = '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>';
 
 /* ---------------- Navigation ---------------- */
 
-async function navigate(path, { push = true, t = tab, select = null } = {}) {
-  if (push && path !== HOME && t.path !== HOME && samePath(path, t.path)) return refresh();
+function saveHistorySpot(t) {
+  if (!t || !t.loaded) return;
+  if (!t.hState) t.hState = [];
+  t.hState[t.hIndex] = {
+    path: t.path,
+    scroll: t === tab ? els.content.scrollTop : (t.scroll || 0),
+    selected: [...t.selected],
+    focusPath: t.items[t.focus]?.path || null,
+  };
+}
+
+function applyRestoredSpot(t, spot, select) {
+  if (select) {
+    els.content.scrollTop = 0;
+    renderWindow(true);
+    selectPath(select);
+    return;
+  }
+  if (spot && samePath(spot.path || '', t.path)) {
+    const exists = new Set(t.items.map((e) => e.path));
+    t.selected = new Set((spot.selected || []).filter((p) => exists.has(p)));
+    t.focus = spot.focusPath ? t.items.findIndex((e) => e.path === spot.focusPath) : -1;
+    t.anchor = t.focus;
+    els.content.scrollTop = spot.scroll || 0;
+    renderWindow(true);
+    paintSelection();
+    return;
+  }
+  els.content.scrollTop = 0;
+  renderWindow(true);
+}
+
+async function navigate(path, { push = true, t = tab, select = null, restoreSpot = null } = {}) {
+  if (push && path !== HOME && t.path !== HOME && samePath(path, t.path)) {
+    const ok = await refresh();
+    if (select && t === tab) selectPath(select);
+    return ok;
+  }
+  if (push) saveHistorySpot(t);
   const id = ++t.loadId;
   // Pendant le chargement (archive de 18 Go : plusieurs secondes), un rafraîchissement automatique du dossier
   // affiché (fichier modifié…) ne doit plus annuler la navigation en silence : refresh() attend la suivante.
   t.navPending = id;
-  try { return await navigateLoad(path, id, { push, t, select }); }
+  try { return await navigateLoad(path, id, { push, t, select, restoreSpot }); }
   finally { if (t.navPending === id) t.navPending = 0; }
 }
 
-async function navigateLoad(path, id, { push, t, select }) {
+async function navigateLoad(path, id, { push, t, select, restoreSpot }) {
+  const cached = !t.virtual && isLocalCacheable(path) ? getDirCache(path) : null;
+  if (cached) {
+    // Affichage instantané en 0 ms depuis le cache mémoire, suivi d'une vérification silencieuse en arrière-plan
+    if (push) {
+      t.history = t.history.slice(0, t.hIndex + 1);
+      t.hState = (t.hState || []).slice(0, t.hIndex + 1);
+      t.history.push(path);
+      t.hState.push(null);
+      t.hIndex = t.history.length - 1;
+    }
+    noteVisit(path);
+    if (t.deep?.running) invoke('search_cancel', { job: t.deep.job }).catch(() => {});
+    Object.assign(t, {
+      path,
+      entries: cached.entries,
+      virtual: null,
+      trash: false,
+      net: false,
+      deep: null,
+      loaded: true,
+      selected: new Set(),
+      anchor: -1,
+      focus: -1,
+      filter: '',
+      scroll: 0,
+      sub: cached.sub || null,
+      info: cached.info || null,
+      git: cached.git || null,
+      prompts: cached.prompts || null,
+      promptsRaw: cached.promptsRaw || null,
+      aiFacets: cached.aiFacets || null,
+    });
+    if (t === tab) {
+      els.search.value = '';
+      watchCurrent();
+      render(true, false);
+      applyRestoredSpot(t, restoreSpot, select);
+      saveTabs();
+    } else {
+      renderTabs();
+    }
+    // Revalidation silencieuse : si le dossier n'a pas bougé sur le disque, le DOM et les miniatures restent intacts
+    invoke('list_dir', { path }).then((raw) => {
+      if (id !== t.loadId || !samePath(t.path, path)) return;
+      const fresh = prepare(raw);
+      const newSig = entrySignature(fresh);
+      putDirCache(path, { entries: fresh, sig: newSig });
+      if (newSig !== cached.sig) {
+        t.entries = fresh;
+        afterLoad(t, true);
+        if (t === tab) {
+          const exists = new Set(fresh.map((e) => e.path));
+          t.selected = new Set([...t.selected].filter((p) => exists.has(p)));
+          const focusPath = t.items[t.focus]?.path;
+          const top = els.content.scrollTop;
+          render(true, false);
+          t.focus = focusPath ? t.items.findIndex((e) => e.path === focusPath) : -1;
+          els.content.scrollTop = top;
+          renderWindow(true);
+          if (select && !t.selected.size) selectPath(select);
+        }
+      } else if (!cached.info && !cached.sub) {
+        afterLoad(t, true);
+      }
+    }).catch((e) => {
+      if (id !== t.loadId) return;
+      dirCache.delete(dirCacheKey(path));
+      if (t === tab) toast(cleanError(e), 'error');
+    });
+    return true;
+  }
+
   let entries = [];
   let virtual = null; // { archive, inner } quand le chemin est dans une archive
   if (path === TRASH) {
@@ -302,20 +476,25 @@ async function navigateLoad(path, id, { push, t, select }) {
       // Pas un dossier : chemin d'une archive (ancien onglet, historique, dossier récent…). Depuis 1.26.0, Kane ne
       // parcourt plus les archives : on montre l'archive dans son dossier (le double-clic l'ouvre dans 7-Zip…).
       const arch = splitArchivePath(path);
-      if (arch && parentOf(arch.archive)) return navigateLoad(parentOf(arch.archive), id, { push, t, select: arch.archive });
+      if (arch && parentOf(arch.archive)) return navigateLoad(parentOf(arch.archive), id, { push, t, select: arch.archive, restoreSpot: null });
       // Dossier partagé qui demande des identifiants (1.27.0) : fenêtre de Windows, puis nouvel essai
       if (t === tab && path.startsWith('\\\\') && !t.netRetry && (await netMaybeLogin(path, e))) {
         t.netRetry = true;
-        try { return await navigateLoad(path, id, { push, t, select }); } finally { t.netRetry = false; }
+        try { return await navigateLoad(path, id, { push, t, select, restoreSpot }); } finally { t.netRetry = false; }
       }
       if (t === tab) toast(cleanError(e), 'error');
       return false;
     }
   }
   if (id !== t.loadId) return false; // une navigation plus récente a eu lieu
+  if (isLocalCacheable(path) && !virtual) {
+    putDirCache(path, { entries, sig: entrySignature(entries) });
+  }
   if (push) {
     t.history = t.history.slice(0, t.hIndex + 1);
+    t.hState = (t.hState || []).slice(0, t.hIndex + 1);
     t.history.push(path);
+    t.hState.push(null);
     t.hIndex = t.history.length - 1;
   }
   noteVisit(path); // dossiers récents de la palette (palette.js)
@@ -324,10 +503,8 @@ async function navigateLoad(path, id, { push, t, select }) {
   if (t === tab) {
     els.search.value = '';
     watchCurrent();
-    render();
-    els.content.scrollTop = 0;
-    renderWindow(true);
-    if (select) selectPath(select);
+    render(true, push && !restoreSpot);
+    applyRestoredSpot(t, restoreSpot, select);
     saveTabs();
   } else {
     renderTabs();
@@ -363,7 +540,9 @@ async function refresh(force = false) {
   }
   if (id !== t.loadId) return false;
   // Rien n'a changé (évènement du système sans effet visible) : on évite tout le rendu et les analyses
-  if (force !== true && t.loaded && entrySignature(entries) === entrySignature(t.entries)) return true;
+  const newSig = entrySignature(entries);
+  if (!t.virtual && isLocalCacheable(t.path)) putDirCache(t.path, { entries, sig: newSig });
+  if (force !== true && t.loaded && newSig === entrySignature(t.entries)) return true;
   t.entries = entries;
   t.loaded = true;
   afterLoad(t, true);
@@ -372,7 +551,7 @@ async function refresh(force = false) {
   t.selected = new Set([...t.selected].filter((p) => exists.has(p)));
   const focusPath = t.items[t.focus]?.path;
   const top = els.content.scrollTop;
-  render(true);
+  render(true, false);
   t.focus = focusPath ? t.items.findIndex((e) => e.path === focusPath) : -1;
   els.content.scrollTop = top;
   renderWindow(true);
@@ -394,11 +573,13 @@ async function goHistory(dir) {
   const t = tab;
   const previous = t.hIndex, next = previous + dir;
   if (t.historyBusy || next < 0 || next >= t.history.length) return;
+  saveHistorySpot(t);
   t.historyBusy = true;
   t.hIndex = next;
   const loadId = t.loadId + 1;
   try {
-    const ok = await navigate(t.history[next], { push: false, t });
+    const spot = t.hState?.[next] || null;
+    const ok = await navigate(t.history[next], { push: false, t, restoreSpot: spot });
     // Ne pas perdre l'historique si le dossier a été supprimé ou le lecteur débranché.
     if (!ok && t.hIndex === next && t.loadId === loadId) { t.hIndex = previous; if (t === tab) renderChrome(); }
   } finally { t.historyBusy = false; }
@@ -690,12 +871,18 @@ function setSort(key, dir) {
 
 function computeItems() {
   syncSort();
+  const { sortKey: k, sortDir: d } = prefs;
+  const canMemo = !tab.filter && !tab.deep && !COLS[k]?.meta && k !== 'rating';
+  const groupMod = typeof kGroupModels !== 'undefined' ? kGroupModels : true;
+  const memoKey = canMemo ? `${k}|${d}|${prefs.foldersFirst ? 1 : 0}|${prefs.showHidden ? 1 : 0}|${prefs.showProtected ? 1 : 0}|${groupMod ? 1 : 0}` : '';
+  if (canMemo && tab._memoEntries === tab.entries && tab._memoKey === memoKey && tab._memoItems) {
+    return tab._memoItems.slice();
+  }
   const flt = parseFilter(tab.filter);
   // isCompanionHidden (kaneos.js) : fichiers voisins d'un modèle d'IA regroupés sous lui
   const list = tab.entries.filter((e) => (prefs.showHidden || !e.hidden) && (prefs.showProtected || !e.protected) && matchFilter(e, flt) && !isCompanionHidden(e));
   // Recherche par description (vision.js) : les images qui ressemblent le plus d'abord
   if (tab.deep?.vision) return list.sort((a, b) => (b.score || 0) - (a.score || 0));
-  const { sortKey: k, sortDir: d } = prefs;
   list.sort((a, b) => {
     if (prefs.foldersFirst && a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
     let r = 0;
@@ -705,6 +892,11 @@ function computeItems() {
     else if (COLS[k]) r = COLS[k].cmp(a, b); // colonnes personnalisables (meta.js)
     return (r || collator.compare(a.display || a.name, b.display || b.name)) * d;
   });
+  if (canMemo) {
+    tab._memoEntries = tab.entries;
+    tab._memoKey = memoKey;
+    tab._memoItems = list.slice();
+  }
   return list;
 }
 
@@ -746,10 +938,10 @@ function saveFolderView() {
 
 const isHomeView = (t = tab) => !!t && t.path === HOME && !t.deep;
 
-function render(deferWindow = false) {
+function render(deferWindow = false, animate = true) {
   syncFolderView();
   if (isHomeView()) { tab.items = []; renderHome(); }
-  else { tab.items = computeItems(); applyGroups(); renderFiles(true, deferWindow); ensureSortMeta(); } // regroupement : groups.js
+  else { tab.items = computeItems(); applyGroups(); renderFiles(animate, deferWindow); ensureSortMeta(); } // regroupement : groups.js
   renderChrome();
   schedulePreview();
 }
@@ -797,11 +989,11 @@ function renderFiles(animate = true, deferWindow = false) {
   }
   layoutWindow();
   if (!deferWindow) renderWindow(true); // sinon, le zoom rend après avoir restauré le défilement
-  // Petite animation d'entrée, seulement à l'affichage d'un dossier (pas au défilement)
+  // Petite animation d'entrée nerveuse, seulement à l'ouverture initiale d'un dossier (pas au défilement ni au retour)
   const vw = paneEl('vwin');
   if (animate && prefs.animations) {
     vw.classList.add('enter');
-    setTimeout(() => vw.classList.remove('enter'), 450);
+    setTimeout(() => vw.classList.remove('enter'), 210);
   }
 }
 
@@ -852,8 +1044,9 @@ function renderWindow(force) {
   if (tab.vrows) { renderGroupedWindow(force); return; }
   const top = els.content.scrollTop - vbody.offsetTop;
   const rows = Math.ceil(tab.items.length / view.cols);
-  const r0 = Math.max(0, Math.floor(top / view.stride) - OVERSCAN);
-  const r1 = Math.min(rows, Math.ceil((top + els.content.clientHeight) / view.stride) + OVERSCAN);
+  const pad = prefs.view === 'grid' ? 4 : 10;
+  const r0 = Math.max(0, Math.floor(top / view.stride) - pad);
+  const r1 = Math.min(rows, Math.ceil((top + els.content.clientHeight) / view.stride) + pad);
   const first = r0 * view.cols;
   const last = Math.min(tab.items.length, r1 * view.cols);
   if (!force && first === view.first && last === view.last) return;
@@ -1329,6 +1522,13 @@ async function pasteWithPrompt(paths, dest, cut) {
   }
   // Résultat : les éléments créés ou modifiés (tableau habituel), plus de quoi annuler exactement (undo.js)
   const res = await invoke('paste', { paths, dest, cut, decisions });
+  if (isLocalCacheable(dest)) dirCache.delete(dirCacheKey(dest));
+  if (cut) {
+    for (const src of paths) {
+      const par = parentOf(src);
+      if (par && isLocalCacheable(par)) dirCache.delete(dirCacheKey(par));
+    }
+  }
   return Object.assign(res.items, { ops: res.ops, replaced: res.replaced });
 }
 
@@ -1427,7 +1627,7 @@ function copyPaths(paths) {
   return copyText(paths.join('\r\n'), paths.length > 1 ? 'Chemins copiés' : 'Chemin copié'); // features.js
 }
 
-function toggleHidden() { savePref('showHidden', !prefs.showHidden); render(); renderWindow(true); }
+function toggleHidden() { savePref('showHidden', !prefs.showHidden); render(false, false); }
 function togglePreview() {
   savePref('preview', !prefs.preview);
   if (!prefs.preview) { closeNative(); els.preview.innerHTML = ''; previewKey = ''; } // stoppe vidéo / son
@@ -1437,7 +1637,7 @@ function togglePreview() {
 function setView(v) {
   prefs.view = v;
   saveFolderView();
-  render();
+  render(true, false);
   if (tab.focus >= 0) scrollToItem(tab.focus);
   renderWindow(true);
 }
@@ -2906,8 +3106,7 @@ function openOptions() {
     document.body.classList.toggle('no-anim', !prefs.animations);
     applyLook();
     previewKey = '';
-    render();
-    renderWindow(true);
+    render(false, false);
     invoke('explorer_guard', { on: prefs.guardExplorer }).catch(() => {});
   };
   invoke('background_status').then((on) => { const c = $('opt-background'); if (c) c.checked = on; }).catch(() => {});
@@ -3009,6 +3208,9 @@ window.addEventListener('DOMContentLoaded', async () => {
   els.content.focus();
   reportStartup(); // temps de démarrage -> demarrage.log (boot.js)
   featuresInit();
-  // Ouvert par « Afficher dans le dossier » d'un autre programme : l'élément visé est sélectionné
-  if (window.__KANE_SELECT__) setTimeout(() => selectPath(window.__KANE_SELECT__), 400);
+  // Ouvert par « Afficher dans le dossier » d'un autre programme : l'élément visé est sélectionné aussitôt
+  if (window.__KANE_SELECT__) {
+    selectPath(window.__KANE_SELECT__);
+    requestAnimationFrame(() => selectPath(window.__KANE_SELECT__));
+  }
 });

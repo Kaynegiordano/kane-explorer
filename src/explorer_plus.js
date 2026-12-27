@@ -354,7 +354,7 @@ function epSendToMenu(sel) {
       },
     });
   }
-  const removables = (window._epDrives || []).filter((d) => d.drive_type === 'removable');
+  const removables = (typeof shared !== 'undefined' && Array.isArray(shared.drives) ? shared.drives : []).filter((d) => d.drive_type === 'removable');
   if (removables.length) {
     items.push('-');
     for (const d of removables) {
@@ -710,7 +710,7 @@ async function epAppendRecentToHome(containerEl) {
         ? fileIcon({ name: r.name, path: r.path, is_dir: r.is_dir, ext })
         : '';
       if (!r.is_dir && thumbExts.has(ext) && typeof thumbUrl === 'function') {
-        return `<img class="ep-recent-thumb" src="${esc(thumbUrl(r.path, 96, r.modified || 0))}" alt="" loading="lazy">`;
+        return `<img class="ep-recent-thumb" src="${esc(thumbUrl({ path: r.path, modified: r.modified || 0, attrs: 0, is_dir: false }, 96))}" alt="" loading="lazy" decoding="async">`;
       }
       return fallback;
     };
@@ -853,18 +853,14 @@ async function epAppendRecentToHome(containerEl) {
   epApplyLayoutClass();
   epInitSearchChips();
 
-  // Mettre en cache les lecteurs avec leur drive_type pour Envoyer vers & clic droit
-  async function refreshDriveCache() {
-    try { window._epDrives = await invoke('drives'); } catch (_) {}
-  }
-  refreshDriveCache();
+  const epDrives = () => (typeof shared !== 'undefined' && Array.isArray(shared.drives) ? shared.drives : []);
 
   // Clic droit sur les lecteurs (sidebar & Accueil)
   document.addEventListener('contextmenu', (ev) => {
     const driveEl = ev.target.closest('#nav-drives .nav-item[data-path], .drive-card[data-path]');
     if (!driveEl) return;
     const p = driveEl.dataset.path;
-    const d = (window._epDrives || []).find((x) => x.path.toLowerCase() === p?.toLowerCase());
+    const d = epDrives().find((x) => x.path.toLowerCase() === p?.toLowerCase());
     if (d) {
       ev.preventDefault();
       ev.stopImmediatePropagation();
@@ -1027,13 +1023,12 @@ async function epAppendRecentToHome(containerEl) {
           extra.push({
             label: 'Monter l’image disque',
             run: async () => {
-              try {
-                const drv = await invoke('mount_disk_image', { path: one.path });
-                toast(drv ? `Montée sur ${drv}` : 'Image disque montée');
-                refreshDriveCache();
-                if (typeof loadSidebar === 'function') loadSidebar();
-                if (drv) navigate(drv);
-              } catch (err) { toast(cleanError(err), 'error'); }
+                  try {
+                    const drv = await invoke('mount_disk_image', { path: one.path });
+                    toast(drv ? `Montée sur ${drv}` : 'Image disque montée');
+                    if (typeof loadSidebar === 'function') await loadSidebar();
+                    if (drv) navigate(drv);
+                  } catch (err) { toast(cleanError(err), 'error'); }
             },
           });
         }
@@ -1183,23 +1178,19 @@ async function epAppendRecentToHome(containerEl) {
     epPermanentDelete(sel);
   }, true);
 
-  // Observer les mises à jour de la sidebar, du fil d'Ariane et de l'Accueil
+  // Observer les mises à jour de la sidebar et du fil d'Ariane (renderHome appelle déjà epAppendRecentToHome)
   const navDrives = document.getElementById('nav-drives');
   const navPlaces = document.getElementById('nav-places');
   const crumbsEl = document.getElementById('crumbs');
-  const contentEl = document.getElementById('content');
 
-  if (navDrives) new MutationObserver(() => { epEnhanceSidebarTree(); refreshDriveCache(); }).observe(navDrives, { childList: true });
+  if (navDrives) new MutationObserver(() => epEnhanceSidebarTree()).observe(navDrives, { childList: true });
   if (navPlaces) new MutationObserver(() => epEnhanceSidebarTree()).observe(navPlaces, { childList: true });
   if (crumbsEl) new MutationObserver(() => epEnhanceCrumbs()).observe(crumbsEl, { childList: true });
-  if (contentEl) new MutationObserver(() => {
-    if (tab && tab.path === HOME) epAppendRecentToHome();
-  }).observe(contentEl, { childList: true });
 
   // Premier passage après chargement initial
   setTimeout(() => {
     epEnhanceSidebarTree();
     epEnhanceCrumbs();
     if (tab && tab.path === HOME) epAppendRecentToHome();
-  }, 450);
+  }, 180);
 })();
