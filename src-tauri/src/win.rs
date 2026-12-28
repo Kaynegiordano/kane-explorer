@@ -144,9 +144,20 @@ pub fn context_menu(hwnd: HWND, paths: &[String]) -> Result<()> {
     }
 }
 
-/// Fenêtre « Propriétés » de Windows (un ou plusieurs éléments).
-pub fn properties(paths: &[String]) -> Result<()> {
+/// Fenêtre « Propriétés » de Windows (lecteur, dossier, fichier ou sélection multiple).
+/// Doit être appelé sur un fil STA persistant (fil principal) : `SHObjectProperties` et `SHMultiFileProperties`
+/// sont asynchrones/non-bloquants et ont besoin que l'appartement COM survive pendant l'ouverture de la fiche.
+pub fn properties(hwnd: HWND, paths: &[String]) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
     unsafe {
+        if paths.len() == 1 {
+            let target = HSTRING::from(paths[0].as_str());
+            if SHObjectProperties(Some(hwnd), SHOP_FILEPATH, &target, PCWSTR::null()).as_bool() {
+                return Ok(());
+            }
+        }
         let items = shell_items(paths)?;
         let data: IDataObject = items.BindToHandler(None, &BHID_DataObject)?;
         SHMultiFileProperties(&data, 0)

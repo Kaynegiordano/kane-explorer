@@ -1141,19 +1141,27 @@ function renderHome() {
       ? `<span class="drive-ring ${tone}" aria-hidden="true"><svg viewBox="0 0 44 44"><circle class="ring-bg" cx="22" cy="22" r="18"/><circle class="ring-fg" cx="22" cy="22" r="18" stroke-dasharray="${circ.toFixed(1)}" stroke-dashoffset="${off}"/></svg><b>${pct}%</b></span>`
       : `<span class="card-ico">${driveIcon(d)}</span>`;
     const usedBytes = d.total ? Math.max(0, d.total - d.free) : 0;
+    const metaExtra = [usedBytes ? `${fmtSize(usedBytes)} utilisés` : '', d.fs || ''].filter(Boolean).join(' · ');
     return `<button class="card drive-card" data-path="${esc(d.path)}"${d.remote ? ` title="${esc(d.remote)}"` : ''}>${ring}<div class="info"><div class="title">${esc(driveName(d))}</div>` +
       (d.total
-        ? `<div class="sub"><b>${fmtSize(d.free)}</b> libres sur ${fmtSize(d.total)}</div><div class="drive-meta">${fmtSize(usedBytes)} utilisés</div>`
-        : '') +
+        ? `<div class="sub"><b>${fmtSize(d.free)}</b> libres sur ${fmtSize(d.total)}</div><div class="drive-meta">${esc(metaExtra)}</div>`
+        : (d.fs ? `<div class="drive-meta">${esc(d.fs)}</div>` : '')) +
       `</div></button>`;
   }).join('') + (match('réseau', 'reseau', 'nas', 'pc', 'partage') ? `<button class="card place-card" data-path="${NETWORK}"><span class="card-ico">${ICON_NETWORK}</span><div class="info"><div class="title">Réseau</div><div class="sub">PC et NAS du réseau, lecteurs partagés</div></div></button>` : '');
   const localDrives = shared.drives.filter((d) => d.total && !d.remote);
   const totBytes = localDrives.reduce((s, d) => s + (d.total || 0), 0);
   const freeBytes = localDrives.reduce((s, d) => s + (d.free || 0), 0);
   const usedPct = totBytes ? Math.round(((totBytes - freeBytes) / totBytes) * 100) : 0;
-  const hero = !q ? `<section class="home-hero"><div class="home-hero-copy"><span class="home-eyebrow">KANE EXPLORER</span><h1>Espace de travail</h1><p>${localDrives.length} lecteur${localDrives.length > 1 ? 's' : ''} local${localDrives.length > 1 ? 'aux' : ''}${totBytes ? ` · <b>${fmtSize(freeBytes)}</b> libres sur ${fmtSize(totBytes)} (${usedPct}% utilisés)` : ''}</p></div><div class="home-hero-actions"><button type="button" class="home-pill" data-home-act="dual" title="Basculer le double panneau (Ctrl+Maj+D)">◫ Double panneau</button><button type="button" class="home-pill" data-home-act="tab" title="Nouvel onglet (Ctrl+T)">＋ Nouvel onglet</button></div></section>` : '';
+  const hero = !q ? `<section class="home-hero"><div class="home-hero-copy"><span class="home-eyebrow">KANE EXPLORER</span><h1>Espace de travail</h1><p>${localDrives.length} lecteur${localDrives.length > 1 ? 's' : ''} local${localDrives.length > 1 ? 'aux' : ''}${totBytes ? ` · <b>${fmtSize(freeBytes)}</b> libres sur ${fmtSize(totBytes)} (${usedPct}% utilisés)` : ''}</p></div><div class="home-hero-actions"><button type="button" class="home-pill" data-home-act="diskmgmt" title="Ouvrir Gestion des disques Windows (diskmgmt.msc)">Gestion des disques</button><button type="button" class="home-pill" data-home-act="systools" title="Outils Windows classiques (Nettoyage, Périphériques, Réseau, Stockage…)">Outils Windows ▾</button><button type="button" class="home-pill" data-home-act="dual" title="Basculer le double panneau (Ctrl+Maj+D)">◫ Double panneau</button><button type="button" class="home-pill" data-home-act="tab" title="Nouvel onglet (Ctrl+T)">＋ Nouvel onglet</button></div></section>` : '';
   const emptyHint = q && !places && !drives ? `<p class="empty">Aucun raccourci correspondant — appuyez sur <b>Entrée</b> pour rechercher « ${esc(tab.filter.trim())} » sur tout le PC.</p>` : '';
   els.content.innerHTML = `<div class="home">${hero}${drives ? `<h2>Lecteurs &amp; Stockage</h2><div class="cards drive-cards">${drives}</div>` : ''}${places ? `<h2>Dossiers correspondants</h2><div class="cards">${places}</div>` : ''}${emptyHint}</div>`;
+  const bDisk = els.content.querySelector('[data-home-act="diskmgmt"]');
+  if (bDisk) bDisk.onclick = () => invoke('open_system_tool', { tool: 'diskmgmt', arg: null }).catch((err) => toast(cleanError(err), 'error'));
+  const bSys = els.content.querySelector('[data-home-act="systools"]');
+  if (bSys) bSys.onclick = () => {
+    const r = bSys.getBoundingClientRect();
+    if (typeof epSystemToolsMenu === 'function') showMenu(r.left, r.bottom + 6, epSystemToolsMenu());
+  };
   const bDual = els.content.querySelector('[data-home-act="dual"]');
   if (bDual) bDual.onclick = () => { if (typeof toggleDual === 'function') toggleDual(); else document.getElementById('dual-btn')?.click(); };
   const bTab = els.content.querySelector('[data-home-act="tab"]');
@@ -1724,6 +1732,13 @@ document.addEventListener('wheel', (ev) => {
   }
   if (isHomeView()) {
     showMenu(ev.clientX, ev.clientY, [
+      { label: 'Gestion des disques (diskmgmt.msc)', run: () => invoke('open_system_tool', { tool: 'diskmgmt', arg: null }).catch((err) => toast(cleanError(err), 'error')) },
+      ...(typeof openNetMap === 'function' ? [{ label: 'Connecter un lecteur réseau…', run: openNetMap }] : []),
+      { label: 'Retirer un périphérique en toute sécurité…', run: () => invoke('open_system_tool', { tool: 'hotplug', arg: null }).catch((err) => toast(cleanError(err), 'error')) },
+      { label: 'Nettoyage de disque', run: () => invoke('open_system_tool', { tool: 'cleanmgr', arg: null }).catch((err) => toast(cleanError(err), 'error')) },
+      { label: 'Gestionnaire de périphériques', run: () => invoke('open_system_tool', { tool: 'devmgmt', arg: null }).catch((err) => toast(cleanError(err), 'error')) },
+      { label: 'Propriétés système', run: () => invoke('open_system_tool', { tool: 'sysdm', arg: null }).catch((err) => toast(cleanError(err), 'error')) },
+      '-',
       { label: (prefs.showHomeRecent ? '✓ ' : '') + 'Afficher les fichiers récents', run: () => { if (typeof epToggleHomeRecent === 'function') epToggleHomeRecent(); else { savePref('showHomeRecent', !prefs.showHomeRecent); renderHome(); } } },
       { label: 'Actualiser', kbd: 'F5', run: () => refresh(true) },
       '-',
@@ -2721,6 +2736,13 @@ els.content.addEventListener('contextmenu', (ev) => {
   }
   if (isHomeView()) {
     showMenu(ev.clientX, ev.clientY, [
+      { label: 'Gestion des disques (diskmgmt.msc)', run: () => invoke('open_system_tool', { tool: 'diskmgmt', arg: null }).catch((err) => toast(cleanError(err), 'error')) },
+      ...(typeof openNetMap === 'function' ? [{ label: 'Connecter un lecteur réseau…', run: openNetMap }] : []),
+      { label: 'Retirer un périphérique en toute sécurité…', run: () => invoke('open_system_tool', { tool: 'hotplug', arg: null }).catch((err) => toast(cleanError(err), 'error')) },
+      { label: 'Nettoyage de disque', run: () => invoke('open_system_tool', { tool: 'cleanmgr', arg: null }).catch((err) => toast(cleanError(err), 'error')) },
+      { label: 'Gestionnaire de périphériques', run: () => invoke('open_system_tool', { tool: 'devmgmt', arg: null }).catch((err) => toast(cleanError(err), 'error')) },
+      { label: 'Propriétés système', run: () => invoke('open_system_tool', { tool: 'sysdm', arg: null }).catch((err) => toast(cleanError(err), 'error')) },
+      '-',
       { label: (prefs.showHomeRecent ? '✓ ' : '') + 'Afficher les fichiers récents', run: () => { if (typeof epToggleHomeRecent === 'function') epToggleHomeRecent(); else { savePref('showHomeRecent', !prefs.showHomeRecent); renderHome(); } } },
       { label: 'Actualiser', kbd: 'F5', run: () => refresh(true) },
       '-',

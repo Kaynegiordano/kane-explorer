@@ -385,43 +385,230 @@ function epTerminalMenu(dir) {
   ];
 }
 
-/* ---------------- Menu contextuel d'un lecteur ---------------- */
+/* ---------------- Outils disques & système Windows (Gestion des disques, Formater, Éjecter…) ---------------- */
+
+function epOpenSystemTool(tool, arg) {
+  return invoke('open_system_tool', { tool, arg: arg || null })
+    .catch((err) => toast(cleanError(err), 'error'));
+}
+
+/** Ferme les onglets / surveillances pointant sur le lecteur avant un formatage ou une éjection. */
+async function epPrepareDriveRelease(drivePath) {
+  const prefix = String(drivePath || '').slice(0, 2).toLowerCase();
+  if (!prefix) return;
+  try {
+    if (typeof dirCache !== 'undefined') {
+      for (const k of [...dirCache.keys()]) if (k.startsWith(prefix)) dirCache.delete(k);
+    }
+    if (tab && String(tab.path || '').toLowerCase().startsWith(prefix)) {
+      await navigate(HOME);
+    }
+    if (typeof tabs !== 'undefined' && Array.isArray(tabs)) {
+      for (const t of tabs) {
+        if (String(t.path || '').toLowerCase().startsWith(prefix)) {
+          t.path = HOME;
+          t.entries = [];
+          t.items = [];
+        }
+      }
+      if (typeof renderTabs === 'function') renderTabs();
+    }
+  } catch {}
+  await invoke('release_drive_handles').catch(() => {});
+}
+
+/** Menu complet des outils Windows classiques (Gestion des disques, périphériques, stockage, réseau…). */
+function epSystemToolsMenu() {
+  return [
+    { label: '<b>Disques &amp; Stockage</b>', disabled: true },
+    { label: 'Gestion des disques (partitionner, lettres, RAW…)', run: () => epOpenSystemTool('diskmgmt') },
+    { label: 'Retirer un périphérique en toute sécurité…', run: () => epOpenSystemTool('hotplug') },
+    { label: 'Nettoyage de disque', run: () => epOpenSystemTool('cleanmgr') },
+    { label: 'Optimiser et défragmenter les lecteurs', run: () => epOpenSystemTool('dfrgui') },
+    ...(typeof openNetMap === 'function' ? [{ label: 'Connecter un lecteur réseau…', run: openNetMap }] : []),
+    { label: 'Paramètres de stockage Windows', run: () => epOpenSystemTool('storage') },
+    '-',
+    { label: '<b>Système &amp; Administration Windows</b>', disabled: true },
+    { label: 'Gestionnaire de périphériques', run: () => epOpenSystemTool('devmgmt') },
+    { label: 'Gestion de l’ordinateur', run: () => epOpenSystemTool('compmgmt') },
+    { label: 'Gestionnaire des tâches', run: () => epOpenSystemTool('taskmgr') },
+    { label: 'Moniteur de ressources', run: () => epOpenSystemTool('resmon') },
+    { label: 'Services Windows', run: () => epOpenSystemTool('services') },
+    { label: 'Connexions réseau (cartes)', run: () => epOpenSystemTool('network') },
+    { label: 'Panneau de configuration', run: () => epOpenSystemTool('control') },
+    { label: 'Propriétés système', run: () => epOpenSystemTool('sysdm') },
+    { label: 'Variables d’environnement', run: () => epOpenSystemTool('env') },
+    { label: 'Applications installées', run: () => epOpenSystemTool('apps') },
+    { label: 'À propos du PC', run: () => epOpenSystemTool('about') },
+    { label: 'Observateur d’événements', run: () => epOpenSystemTool('eventvwr') },
+  ];
+}
+
+/** Boîte de formatage fiable (démontage forcé UAC + Format-Volume + accès Gestion des disques / assistant Windows). */
+function epOpenFormatModal(drive) {
+  const letter = (drive.letter || drive.path.slice(0, 1)).toUpperCase();
+  const isRemovable = drive.drive_type === 'removable';
+  const curFs = (drive.fs || '').toUpperCase();
+  const totalGb = drive.total ? drive.total / (1024 * 1024 * 1024) : 0;
+  const defaultFs = curFs === 'NTFS' || curFs === 'EXFAT' || curFs === 'FAT32'
+    ? (curFs === 'EXFAT' ? 'exFAT' : curFs)
+    : (isRemovable ? (totalGb > 32 ? 'exFAT' : 'FAT32') : 'NTFS');
+  const title = drive.label ? `${drive.label} (${letter}:)` : `Lecteur (${letter}:)`;
+
+  openModal(`
+    <h2>Formater ${esc(title)}</h2>
+    <p class="lead">
+      ${drive.total ? `${fmtSize(drive.total)}` : 'Lecteur'}${drive.fs ? ` · Actuel : <b>${esc(drive.fs)}</b>` : ''}${isRemovable ? ' · Amovible' : ''}
+    </p>
+    <p style="margin:0 0 12px;padding:9px 12px;border-radius:10px;background:color-mix(in srgb,var(--danger) 12%,transparent);border:1px solid color-mix(in srgb,var(--danger) 35%,transparent);font-size:12.5px">
+      ⚠️ <b>Attention :</b> le formatage effacera définitivement toutes les données présentes sur <b>${esc(letter)}:</b>.
+    </p>
+    <fieldset>
+      <legend>Paramètres du formatage</legend>
+      <label class="opt" style="justify-content:space-between">
+        <span>Système de fichiers</span>
+        <select id="ep-fmt-fs" style="height:31px;padding:0 10px;border-radius:8px;border:1px solid var(--border);background:var(--well);color:var(--text);font:inherit;min-width:190px">
+          <option value="exFAT" ${defaultFs === 'exFAT' ? 'selected' : ''}>exFAT (idéal clés USB &gt; 4 Go)</option>
+          <option value="NTFS" ${defaultFs === 'NTFS' ? 'selected' : ''}>NTFS (Windows)</option>
+          <option value="FAT32" ${defaultFs === 'FAT32' ? 'selected' : ''}>FAT32 (universel, ≤ 32 Go)</option>
+        </select>
+      </label>
+      <label class="opt" style="justify-content:space-between;gap:12px">
+        <span>Nom de volume</span>
+        <input type="text" id="ep-fmt-label" value="${esc(drive.label || '')}" maxlength="32" placeholder="Nom du lecteur" spellcheck="false" style="max-width:240px">
+      </label>
+      <label class="opt"><input type="checkbox" id="ep-fmt-quick" checked> Formatage rapide (recommandé)</label>
+    </fieldset>
+    <p id="ep-fmt-status" style="margin:8px 0 0;font-size:12.5px;color:var(--muted)" hidden></p>
+    <div class="foot">
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="btn" id="ep-fmt-diskmgmt" title="Ouvrir diskmgmt.msc pour partitionner ou réparer un disque RAW">Gestion des disques…</button>
+        <button class="btn" id="ep-fmt-win" title="Ouvrir la boîte Windows classique">Assistant Windows…</button>
+      </div>
+      <div style="display:flex;gap:8px">
+        <button class="btn" id="ep-fmt-cancel">Annuler</button>
+        <button class="btn danger" id="ep-fmt-go">Démarrer le formatage</button>
+      </div>
+    </div>
+  `);
+
+  const fsEl = modalBox.querySelector('#ep-fmt-fs');
+  const lblEl = modalBox.querySelector('#ep-fmt-label');
+  const quickEl = modalBox.querySelector('#ep-fmt-quick');
+  const stEl = modalBox.querySelector('#ep-fmt-status');
+  const goBtn = modalBox.querySelector('#ep-fmt-go');
+  const cancelBtn = modalBox.querySelector('#ep-fmt-cancel');
+
+  modalBox.querySelector('#ep-fmt-diskmgmt').onclick = () => {
+    epOpenSystemTool('diskmgmt');
+  };
+  modalBox.querySelector('#ep-fmt-win').onclick = async () => {
+    closeModal();
+    await epPrepareDriveRelease(drive.path);
+    try {
+      await invoke('format_drive', { drive: drive.path });
+      if (typeof loadSidebar === 'function') await loadSidebar();
+      if (isHomeView()) renderHome();
+    } catch (err) { toast(cleanError(err), 'error'); }
+  };
+  cancelBtn.onclick = () => closeModal();
+
+  goBtn.onclick = async () => {
+    const fs = fsEl.value;
+    const label = lblEl.value.trim();
+    const quick = quickEl.checked;
+    goBtn.disabled = true;
+    cancelBtn.disabled = true;
+    stEl.hidden = false;
+    stEl.innerHTML = `<span class="spinner"></span> Libération du lecteur ${esc(letter)}: et formatage en ${esc(fs)}… (validez la demande Administrateur si Windows la demande)`;
+    try {
+      await epPrepareDriveRelease(drive.path);
+      await invoke('format_drive_direct', { drive: drive.path, fs, label, quick });
+      closeModal();
+      toast(`Lecteur ${letter}: formaté en ${fs} avec succès`);
+      if (typeof loadSidebar === 'function') await loadSidebar();
+      if (isHomeView()) renderHome();
+    } catch (err) {
+      stEl.innerHTML = `<span style="color:var(--danger)">${esc(cleanError(err))}</span>`;
+      goBtn.disabled = false;
+      cancelBtn.disabled = false;
+    }
+  };
+}
+
+async function epRenameVolume(drive) {
+  const letter = (drive.letter || drive.path.slice(0, 1)).toUpperCase();
+  const next = await promptDialog(`Renommer le volume (${letter}:)`, drive.label || '');
+  if (next === null) return;
+  try {
+    await invoke('rename_volume', { drive: drive.path, label: next });
+    toast(`Volume ${letter}: renommé`);
+    if (typeof loadSidebar === 'function') await loadSidebar();
+    if (isHomeView()) renderHome();
+  } catch (err) { toast(cleanError(err), 'error'); }
+}
+
+/* ---------------- Menu contextuel complet d'un lecteur (parité Explorateur Windows) ---------------- */
 
 function epDriveMenu(drive, x, y) {
+  const letter = (drive.letter || drive.path.slice(0, 1)).toUpperCase();
   const isRemovable = drive.drive_type === 'removable' || drive.drive_type === 'cdrom';
+  const isSystem = letter === 'C';
+  const pinned = typeof isPinned === 'function' && isPinned(drive.path);
   const items = [
     { label: 'Ouvrir', run: () => navigate(drive.path) },
-    { label: 'Ouvrir dans un nouvel onglet', run: () => newTab(drive.path) },
+    { label: 'Ouvrir dans un nouvel onglet', run: () => newTab(drive.path, { activate: false }) },
+    { label: 'Ouvrir dans une nouvelle fenêtre', run: () => winCall('new_window', { path: drive.path }) },
     '-',
   ];
   if (isRemovable) {
     items.push({
-      label: 'Éjecter',
+      label: 'Éjecter en toute sécurité',
       run: async () => {
         try {
+          await epPrepareDriveRelease(drive.path);
           await invoke('eject_drive', { drive: drive.path });
-          toast(`${drive.letter}: éjecté en toute sécurité`);
-          if (typeof loadSidebar === 'function') loadSidebar();
-        } catch (err) { toast(cleanError(err), 'error'); }
+          toast(`${letter}: éjecté en toute sécurité`);
+          if (typeof loadSidebar === 'function') await loadSidebar();
+          if (isHomeView()) renderHome();
+        } catch (err) {
+          toast(cleanError(err), 'error');
+          epOpenSystemTool('hotplug');
+        }
       },
     });
+    if (drive.drive_type === 'removable') {
+      items.push({ label: 'Retirer un périphérique (assistant Windows)…', run: () => epOpenSystemTool('hotplug') });
+    }
+  }
+  if (drive.remote && typeof netDisconnect === 'function') {
+    items.push({ label: 'Déconnecter le lecteur réseau', run: () => netDisconnect(drive) });
+  }
+  if (!drive.remote && drive.drive_type !== 'cdrom') {
+    items.push({ label: 'Renommer le volume…', run: () => epRenameVolume(drive) });
+  }
+  if (!isSystem && !drive.remote && drive.drive_type !== 'cdrom') {
+    items.push({ label: 'Formater…', run: () => epOpenFormatModal(drive) });
   }
   items.push(
-    {
-      label: 'Nettoyage de disque',
-      run: () => invoke('disk_cleanup', { drive: drive.path }).catch((err) => toast(cleanError(err), 'error')),
-    },
-    ...(drive.letter.toUpperCase() !== 'C' && drive.drive_type !== 'cdrom'
-      ? [{
-          label: 'Formater…',
-          run: () => invoke('format_drive', { drive: drive.path }).catch((err) => toast(cleanError(err), 'error')),
-        }]
-      : []),
     '-',
-    {
-      label: 'Propriétés Windows',
-      run: () => invoke('properties', { paths: [drive.path] }).catch((err) => toast(cleanError(err), 'error')),
-    }
+    ...(typeof openDiskUsage === 'function' ? [{ label: 'Analyser l’espace disque', run: () => openDiskUsage(drive.path) }] : []),
+    { label: 'Nettoyage de disque', run: () => invoke('disk_cleanup', { drive: drive.path }).catch((err) => toast(cleanError(err), 'error')) },
+    ...(!drive.remote && drive.drive_type !== 'cdrom'
+      ? [
+          { label: 'Vérifier les erreurs (chkdsk)', run: () => epOpenSystemTool('chkdsk', drive.path) },
+          { label: 'Optimiser et défragmenter…', run: () => epOpenSystemTool('dfrgui') },
+        ]
+      : []),
+    { label: 'Gestion des disques (diskmgmt.msc)', run: () => epOpenSystemTool('diskmgmt') },
+    '-',
+    { label: 'Ouvrir dans le Terminal', run: () => openTerminal(drive.path) },
+    { label: 'Ouvrir dans le Terminal (Admin)', run: () => invoke('open_terminal_kind', { path: drive.path, kind: 'wt-admin' }).catch((err) => toast(cleanError(err), 'error')) },
+    ...(typeof pinFolder === 'function' ? [{ label: pinned ? 'Désépingler de la barre latérale' : 'Épingler dans la barre latérale', run: () => (pinned ? unpinFolder(drive.path) : pinFolder(drive.path)) }] : []),
+    { label: 'Copier le chemin', run: () => copyPaths([drive.path]) },
+    '-',
+    { label: 'Propriétés', kbd: 'Alt+Entrée', run: () => showProperties([drive.path]) },
+    { label: 'Plus d’options Windows', run: () => shellMenu([drive.path]) }
   );
   showMenu(x, y, items);
 }
@@ -860,6 +1047,12 @@ async function epAppendRecentToHome(containerEl) {
     const driveEl = ev.target.closest('#nav-drives .nav-item[data-path], .drive-card[data-path]');
     if (!driveEl) return;
     const p = driveEl.dataset.path;
+    if (ev.shiftKey && p) {
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      if (typeof shellMenu === 'function') shellMenu([p]);
+      return;
+    }
     const d = epDrives().find((x) => x.path.toLowerCase() === p?.toLowerCase());
     if (d) {
       ev.preventDefault();

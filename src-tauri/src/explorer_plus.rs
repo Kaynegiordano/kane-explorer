@@ -719,19 +719,19 @@ pub fn mount_disk_image(path: &str) -> Result<String, String> {
 #[cfg(windows)]
 pub fn eject_drive(drive: &str) -> Result<(), String> {
     let letter = drive.chars().next().filter(|c| c.is_ascii_alphabetic()).ok_or("Lecteur invalide")?;
-    let root = format!("{}:", letter.to_ascii_uppercase());
+    let up = letter.to_ascii_uppercase();
+    let root = format!("{up}:");
     let script = format!(
         "$d = '{root}'; \
          try {{ \
-           $vol = Get-Volume -DriveLetter '{letter}' -ErrorAction SilentlyContinue; \
+           $vol = Get-Volume -DriveLetter '{up}' -ErrorAction SilentlyContinue; \
            $img = $vol | Get-DiskImage -ErrorAction SilentlyContinue; \
            if ($img) {{ Dismount-DiskImage -ImagePath $img.ImagePath | Out-Null; exit 0 }} \
          }} catch {{}}; \
          $shell = New-Object -ComObject Shell.Application; \
          $item = $shell.NameSpace(17).ParseName($d); \
          if ($item) {{ $item.InvokeVerb('Eject'); exit 0 }} \
-         exit 1",
-        letter = letter.to_ascii_uppercase()
+         exit 1"
     );
     let out = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
@@ -744,26 +744,240 @@ pub fn eject_drive(drive: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Ouvre l'assistant natif Windows « Formater » (`SHFormatDrive`) sur un fil STA dédié avec fenêtre parente.
 #[cfg(windows)]
-pub fn format_drive(drive: &str) -> Result<(), String> {
+pub fn format_drive(hwnd: isize, drive: &str) -> Result<(), String> {
     let letter = drive.chars().next().filter(|c| c.is_ascii_alphabetic()).ok_or("Lecteur invalide")?;
-    let idx = (letter.to_ascii_uppercase() as u32) - ('A' as u32);
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::Shell::{SHFormatDrive, SHFMT_ID_DEFAULT, SHFMT_OPT_FULL};
+    let up = letter.to_ascii_uppercase();
+    let sys_drive = std::env::var("SystemDrive")
+        .ok()
+        .and_then(|s| s.chars().next())
+        .map(|c| c.to_ascii_uppercase())
+        .unwrap_or('C');
+    if up == sys_drive {
+        return Err(format!("Impossible de formater le lecteur système {up}:"));
+    }
+    let idx = (up as u32) - ('A' as u32);
+    std::thread::spawn(move || {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Shell::{SHFormatDrive, SHFMT_ID_DEFAULT, SHFMT_OPT};
+        let _com = crate::win::ComGuard::sta();
+        unsafe {
+            // SHFMT_OPT(0) = option par défaut (Formatage rapide coché, identique à l'Explorateur Windows)
+            let _ = SHFormatDrive(HWND(hwnd as *mut _), idx, SHFMT_ID_DEFAULT, SHFMT_OPT(0));
+        }
+    })
+    .join()
+    .map_err(|_| "Opération interrompue".to_string())?;
+    Ok(())
+}
+
+/// Exécute un programme avec élévation UAC (`runas`) et attend sa fin ; renvoie le code de sortie.
+#[cfg(windows)]
+fn run_elevated_wait(file: &str, params: &str, show: i32) -> Result<u32, String> {
+    use windows::core::{w, HSTRING, PCWSTR};
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    let f = HSTRING::from(file);
+    let p = HSTRING::from(params);
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(f.as_ptr()),
+        lpParameters: PCWSTR(p.as_ptr()),
+        nShow: show,
+        ..Default::default()
+    };
     unsafe {
-        let _ = SHFormatDrive(HWND::default(), idx, SHFMT_ID_DEFAULT, SHFMT_OPT_FULL);
+        if ShellExecuteExW(&mut sei).is_err() {
+            if GetLastError() == ERROR_CANCELLED {
+                return Err("Opération annulée (autorisation administrateur refusée).".into());
+            }
+            return Err("Impossible de lancer l'opération en mode administrateur.".into());
+        }
+        let h = sei.hProcess;
+        if h.is_invalid() {
+            return Ok(0);
+        }
+        let _ = WaitForSingleObject(h, INFINITE);
+        let mut code = 0u32;
+        let _ = GetExitCodeProcess(h, &mut code);
+        let _ = CloseHandle(h);
+        Ok(code)
+    }
+}
+
+/// Formate un lecteur directement avec élévation UAC (`Format-Volume -Force`) : démonte les verrous récalcitrants
+/// qui font échouer `SHFormatDrive` (« Windows n'a pas pu effectuer le formatage »).
+#[cfg(windows)]
+pub fn format_drive_direct(drive: &str, fs: &str, label: &str, quick: bool) -> Result<(), String> {
+    let letter = drive.chars().next().filter(|c| c.is_ascii_alphabetic()).ok_or("Lecteur invalide")?;
+    let up = letter.to_ascii_uppercase();
+    let sys_drive = std::env::var("SystemDrive")
+        .ok()
+        .and_then(|s| s.chars().next())
+        .map(|c| c.to_ascii_uppercase())
+        .unwrap_or('C');
+    if up == sys_drive {
+        return Err(format!("Impossible de formater le lecteur système {up}:"));
+    }
+    let fs_norm = match fs.trim().to_ascii_uppercase().as_str() {
+        "NTFS" => "NTFS",
+        "EXFAT" => "exFAT",
+        "FAT32" => "FAT32",
+        _ => return Err("Système de fichiers non pris en charge (NTFS, exFAT ou FAT32)".into()),
+    };
+    let clean_label: String = label
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '"' | '`' | '$' | '\r' | '\n' | '\\' | '/' | ':' | '*' | '?' | '<' | '>' | '|'))
+        .take(if fs_norm == "FAT32" { 11 } else { 32 })
+        .collect();
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let ps1 = std::env::temp_dir().join(format!("kane-fmt-{stamp}.ps1"));
+    let err_file = std::env::temp_dir().join(format!("kane-fmt-{stamp}.err"));
+    let err_esc = err_file.to_string_lossy().replace('\'', "''");
+    let full_flag = if quick { "" } else { " -Full" };
+    let label_arg = if clean_label.is_empty() {
+        String::new()
+    } else {
+        format!(" -NewFileSystemLabel '{}'", clean_label.replace('\'', "''"))
+    };
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'\r\n\
+         try {{\r\n\
+           Format-Volume -DriveLetter '{up}' -FileSystem '{fs_norm}'{label_arg}{full_flag} -Force -Confirm:$false | Out-Null\r\n\
+           exit 0\r\n\
+         }} catch {{\r\n\
+           [IO.File]::WriteAllText('{err_esc}', $_.Exception.Message, [Text.UTF8Encoding]::new($false))\r\n\
+           exit 1\r\n\
+         }}\r\n"
+    );
+    std::fs::write(&ps1, script.as_bytes()).map_err(|e| e.to_string())?;
+    let params = format!(
+        "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{}\"",
+        ps1.to_string_lossy()
+    );
+    let res = run_elevated_wait("powershell.exe", &params, 0);
+    let err_msg = std::fs::read_to_string(&err_file).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let _ = std::fs::remove_file(&ps1);
+    let _ = std::fs::remove_file(&err_file);
+
+    let code = res?;
+    if code != 0 {
+        return Err(err_msg.unwrap_or_else(|| {
+            format!("Impossible de formater {up}: (vérifiez que le lecteur n'est pas protégé en écriture ou utilisez Gestion des disques).")
+        }));
+    }
+    Ok(())
+}
+
+/// Renomme le nom de volume d'un lecteur (`SetVolumeLabelW`, avec repli administrateur si nécessaire).
+#[cfg(windows)]
+pub fn rename_volume(drive: &str, label: &str) -> Result<(), String> {
+    let letter = drive.chars().next().filter(|c| c.is_ascii_alphabetic()).ok_or("Lecteur invalide")?;
+    let up = letter.to_ascii_uppercase();
+    let clean: String = label
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .take(32)
+        .collect();
+    let root_w: Vec<u16> = format!("{up}:\\\0").encode_utf16().collect();
+    let label_w: Vec<u16> = clean.encode_utf16().chain(std::iter::once(0)).collect();
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::SetVolumeLabelW(
+            root_w.as_ptr(),
+            if clean.is_empty() { std::ptr::null() } else { label_w.as_ptr() },
+        ) != 0
+    };
+    if ok {
+        return Ok(());
+    }
+    // Disque fixe NTFS : demande une élévation UAC si le compte standard n'a pas le droit
+    let params = format!("/c label {up}: {}", clean.replace('&', "").replace('|', "").replace('^', ""));
+    let code = run_elevated_wait("cmd.exe", &params, 0)?;
+    if code != 0 {
+        return Err(format!("Impossible de renommer le volume {up}:"));
+    }
+    Ok(())
+}
+
+/// Ouvre les outils classiques de Windows (Gestion des disques, Nettoyage, Défragmentation,
+/// Retirer en toute sécurité, Gestionnaire de périphériques, Panneau de configuration, etc.).
+#[cfg(windows)]
+pub fn open_system_tool(tool: &str, arg: Option<&str>) -> Result<(), String> {
+    use windows::core::{w, HSTRING, PCWSTR};
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let drive_letter = arg
+        .and_then(|s| s.chars().next())
+        .filter(|c| c.is_ascii_alphabetic())
+        .map(|c| c.to_ascii_uppercase());
+
+    let (verb, file, params): (&str, String, String) = match tool {
+        "diskmgmt" => ("open", "diskmgmt.msc".into(), String::new()),
+        "devmgmt" => ("open", "devmgmt.msc".into(), String::new()),
+        "compmgmt" => ("open", "compmgmt.msc".into(), String::new()),
+        "dfrgui" => ("open", "dfrgui.exe".into(), String::new()),
+        "cleanmgr" => (
+            "open",
+            "cleanmgr.exe".into(),
+            drive_letter.map(|l| format!("/d {l}")).unwrap_or_default(),
+        ),
+        "hotplug" => ("open", "rundll32.exe".into(), "shell32.dll,Control_RunDLL hotplug.dll".into()),
+        "taskmgr" => ("open", "taskmgr.exe".into(), String::new()),
+        "resmon" => ("open", "resmon.exe".into(), String::new()),
+        "services" => ("open", "services.msc".into(), String::new()),
+        "control" => ("open", "control.exe".into(), String::new()),
+        "sysdm" => ("open", "sysdm.cpl".into(), String::new()),
+        "env" => ("open", "rundll32.exe".into(), "sysdm.cpl,EditEnvironmentVariables".into()),
+        "storage" => ("open", "ms-settings:storagesense".into(), String::new()),
+        "about" => ("open", "ms-settings:about".into(), String::new()),
+        "apps" => ("open", "ms-settings:appsfeatures".into(), String::new()),
+        "network" => ("open", "ncpa.cpl".into(), String::new()),
+        "eventvwr" => ("open", "eventvwr.msc".into(), String::new()),
+        "regedit" => ("open", "regedit.exe".into(), String::new()),
+        "chkdsk" => {
+            let l = drive_letter.ok_or("Lecteur invalide pour la vérification")?;
+            (
+                "runas",
+                "cmd.exe".into(),
+                format!("/k echo Verification du lecteur {l}: ... && chkdsk {l}: /scan"),
+            )
+        }
+        _ => return Err(format!("Outil système inconnu : {tool}")),
+    };
+
+    let f = HSTRING::from(file.as_str());
+    let p = HSTRING::from(params.as_str());
+    let v = if verb == "runas" { w!("runas") } else { w!("open") };
+    let r = unsafe {
+        ShellExecuteW(
+            None,
+            v,
+            PCWSTR(f.as_ptr()),
+            if params.is_empty() { PCWSTR::null() } else { PCWSTR(p.as_ptr()) },
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (r.0 as isize) <= 32 {
+        return Err(format!("Impossible d'ouvrir {file}"));
     }
     Ok(())
 }
 
 #[cfg(windows)]
 pub fn disk_cleanup(drive: &str) -> Result<(), String> {
-    let letter = drive.chars().next().filter(|c| c.is_ascii_alphabetic()).ok_or("Lecteur invalide")?;
-    Command::new("cleanmgr.exe")
-        .args(["/d", &letter.to_ascii_uppercase().to_string()])
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    open_system_tool("cleanmgr", Some(drive))
 }
 
 /* ---------------- Dossier compressé vide & Raccourcis avancés ---------------- */

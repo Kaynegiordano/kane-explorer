@@ -70,6 +70,9 @@ struct Drive {
     remote: Option<String>,
     /// Type de lecteur : fixed, removable, cdrom, network, ramdisk, unknown
     drive_type: String,
+    /// Système de fichiers (NTFS, FAT32, exFAT…)
+    #[serde(skip_serializing_if = "String::is_empty")]
+    fs: String,
 }
 
 #[derive(Serialize)]
@@ -420,10 +423,11 @@ async fn onedrive_set(paths: Vec<String>, keep: bool) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn drive_info(root: &str) -> (String, u64, u64) {
+fn drive_info(root: &str) -> (String, String, u64, u64) {
     use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetVolumeInformationW};
     let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
     let mut label = [0u16; 261];
+    let mut fs_buf = [0u16; 64];
     let (mut free, mut total) = (0u64, 0u64);
     unsafe {
         GetVolumeInformationW(
@@ -433,18 +437,24 @@ fn drive_info(root: &str) -> (String, u64, u64) {
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            0,
+            fs_buf.as_mut_ptr(),
+            fs_buf.len() as u32,
         );
         GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, std::ptr::null_mut());
     }
     let len = label.iter().position(|&c| c == 0).unwrap_or(0);
-    (String::from_utf16_lossy(&label[..len]), total, free)
+    let fs_len = fs_buf.iter().position(|&c| c == 0).unwrap_or(0);
+    (
+        String::from_utf16_lossy(&label[..len]),
+        String::from_utf16_lossy(&fs_buf[..fs_len]),
+        total,
+        free,
+    )
 }
 
 #[cfg(not(windows))]
-fn drive_info(_: &str) -> (String, u64, u64) {
-    (String::new(), 0, 0)
+fn drive_info(_: &str) -> (String, String, u64, u64) {
+    (String::new(), String::new(), 0, 0)
 }
 
 /// Lettres de lecteurs présentes, vues par Windows (aucun accès disque : instantané).
@@ -505,7 +515,7 @@ async fn drives() -> Vec<Drive> {
         }
         drop(tx);
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
-        let mut infos: Vec<Option<(String, u64, u64)>> = vec![None; roots.len()];
+        let mut infos: Vec<Option<(String, String, u64, u64)>> = vec![None; roots.len()];
         let mut n = 0;
         while n < roots.len() {
             match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
@@ -520,7 +530,7 @@ async fn drives() -> Vec<Drive> {
             .into_iter()
             .zip(infos)
             .map(|(path, info)| {
-                let (label, total, free) = info.unwrap_or_default();
+                let (label, fs, total, free) = info.unwrap_or_default();
                 #[cfg(windows)]
                 let remote = netplaces::remote_of(&path);
                 #[cfg(not(windows))]
@@ -529,7 +539,7 @@ async fn drives() -> Vec<Drive> {
                 let drive_type = explorer_plus::drive_type_str(&path).to_string();
                 #[cfg(not(windows))]
                 let drive_type = "fixed".to_string();
-                Drive { letter: path[..1].to_string(), label, path, total, free, remote, drive_type }
+                Drive { letter: path[..1].to_string(), label, path, total, free, remote, drive_type, fs }
             })
             .collect()
     })
@@ -2243,18 +2253,10 @@ async fn shell_menu(window: WebviewWindow, paths: Vec<String>) -> Result<(), Str
 
 #[cfg(windows)]
 #[tauri::command]
-async fn properties(_window: WebviewWindow, paths: Vec<String>) -> Result<(), String> {
-    // Fil STA dédié : un lecteur lent, un partage réseau ou une extension Shell dans « Propriétés » ne fige jamais l'interface
-    blocking(move || {
-        std::thread::spawn(move || {
-            let _com = win::ComGuard::sta();
-            win::properties(&paths)
-        })
-        .join()
-        .map_err(|_| "Opération interrompue".to_string())?
-        .map_err(err)
-    })
-    .await?
+async fn properties(window: WebviewWindow, paths: Vec<String>) -> Result<(), String> {
+    // Exécuté sur le fil STA principal (persistant) : `SHObjectProperties` / `SHMultiFileProperties` sont
+    // asynchrones/non-bloquants et ont besoin que l'appartement COM et le HWND parent restent vivants.
+    on_main(&window, move |hwnd| win::properties(hwnd, &paths)).await?.map_err(err)
 }
 
 #[cfg(windows)]
@@ -3419,16 +3421,78 @@ async fn mount_disk_image(path: String) -> Result<String, String> {
     blocking(move || explorer_plus::mount_disk_image(&path)).await?
 }
 
-#[cfg(windows)]
+/// Libère tous les descripteurs de dossiers/aperçus détenus par Kane avant un formatage ou une éjection.
+fn release_all_watchers(app: &tauri::AppHandle) {
+    let old: Vec<_> = app
+        .state::<WatchState>()
+        .0
+        .lock()
+        .map(|mut m| m.drain().map(|(_, w)| w).collect())
+        .unwrap_or_default();
+    drop(old);
+    #[cfg(windows)]
+    let _ = win::native_preview_close();
+}
+
 #[tauri::command]
-async fn eject_drive(drive: String) -> Result<(), String> {
-    blocking(move || explorer_plus::eject_drive(&drive)).await?
+async fn release_drive_handles(app: tauri::AppHandle) -> Result<(), String> {
+    blocking(move || {
+        release_all_watchers(&app);
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    })
+    .await
 }
 
 #[cfg(windows)]
 #[tauri::command]
-async fn format_drive(drive: String) -> Result<(), String> {
-    blocking(move || explorer_plus::format_drive(&drive)).await?
+async fn eject_drive(app: tauri::AppHandle, drive: String) -> Result<(), String> {
+    blocking(move || {
+        release_all_watchers(&app);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        explorer_plus::eject_drive(&drive)
+    })
+    .await?
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn format_drive(app: tauri::AppHandle, window: WebviewWindow, drive: String) -> Result<(), String> {
+    let hwnd = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+    blocking(move || {
+        release_all_watchers(&app);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        explorer_plus::format_drive(hwnd, &drive)
+    })
+    .await?
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn format_drive_direct(
+    app: tauri::AppHandle,
+    drive: String,
+    fs: String,
+    label: String,
+    quick: bool,
+) -> Result<(), String> {
+    blocking(move || {
+        release_all_watchers(&app);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        explorer_plus::format_drive_direct(&drive, &fs, &label, quick)
+    })
+    .await?
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn rename_volume(drive: String, label: String) -> Result<(), String> {
+    blocking(move || explorer_plus::rename_volume(&drive, &label)).await?
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn open_system_tool(tool: String, arg: Option<String>) -> Result<(), String> {
+    blocking(move || explorer_plus::open_system_tool(&tool, arg.as_deref())).await?
 }
 
 #[cfg(windows)]
@@ -4055,8 +4119,12 @@ pub fn run() {
             get_file_attributes,
             set_file_attributes,
             mount_disk_image,
+            release_drive_handles,
             eject_drive,
             format_drive,
+            format_drive_direct,
+            rename_volume,
+            open_system_tool,
             disk_cleanup,
             create_empty_zip,
             create_empty_bmp,
