@@ -1961,15 +1961,40 @@ pub fn system_uses_dark_theme() -> bool {
     ok && val == 0
 }
 
-/// Active ou coupe le fond en verre dépoli natif de Windows 11 (Desktop Acrylic `DWMSBT_TRANSIENTWINDOW`)
-/// et synchronise le thème sombre/clair + les coins arrondis avec DWM, sans aucun ralentissement au déplacement.
+/// Active ou coupe le fond en verre dépoli translucide (Acrylic `SetWindowCompositionAttribute` sans voile opaque
+/// Microsoft, reste translucide même fenêtre inactive, avec coins arrondis natifs Windows 11).
 pub fn apply_window_glass(hwnd: HWND, enabled: bool, dark: Option<bool>) {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
     use windows::Win32::Graphics::Dwm::{
         DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
         DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
         DWMWCP_ROUND, DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
     };
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
     use windows::Win32::UI::Controls::MARGINS;
+
+    #[repr(C)]
+    struct AccentPolicy {
+        accent_state: u32,
+        accent_flags: u32,
+        gradient_color: u32,
+        animation_id: u32,
+    }
+    #[repr(C)]
+    struct WindowCompositionAttribData {
+        attrib: u32,
+        pv_data: *mut c_void,
+        cb_data: usize,
+    }
+    type SwcaFn = unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
+
+    static SWCA: OnceLock<Option<SwcaFn>> = OnceLock::new();
+    let swca = *SWCA.get_or_init(|| unsafe {
+        let hmod = GetModuleHandleW(w!("user32.dll")).or_else(|_| LoadLibraryW(w!("user32.dll"))).ok()?;
+        let proc = GetProcAddress(hmod, PCSTR(b"SetWindowCompositionAttribute\0".as_ptr()))?;
+        Some(std::mem::transmute::<_, SwcaFn>(proc))
+    });
 
     let is_dark: u32 = u32::from(dark.unwrap_or_else(system_uses_dark_theme));
     let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
@@ -1978,7 +2003,6 @@ pub fn apply_window_glass(hwnd: HWND, enabled: bool, dark: Option<bool>) {
     } else {
         MARGINS { cxLeftWidth: 1, cxRightWidth: 1, cyTopHeight: 1, cyBottomHeight: 1 }
     };
-    let backdrop: DWM_SYSTEMBACKDROP_TYPE = if enabled { DWMSBT_TRANSIENTWINDOW } else { DWMSBT_NONE };
 
     unsafe {
         let _ = DwmSetWindowAttribute(
@@ -1994,11 +2018,41 @@ pub fn apply_window_glass(hwnd: HWND, enabled: bool, dark: Option<bool>) {
             std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
         );
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            &backdrop as *const DWM_SYSTEMBACKDROP_TYPE as *const _,
-            std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
-        );
+
+        if let Some(set_wca) = swca {
+            // Coupe le backdrop système (qui impose un voile opaque ~72 % en clair et gris uni hors focus)
+            // pour laisser Acrylic SWCA fournir un vrai flou gaussien pur, teinté exclusivement par le CSS.
+            let none: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_NONE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &none as *const DWM_SYSTEMBACKDROP_TYPE as *const _,
+                std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+            );
+            let mut policy = if enabled {
+                AccentPolicy {
+                    accent_state: 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
+                    accent_flags: 0,
+                    gradient_color: 0x01FF_FFFF, // alpha minimal 1/255 : flou pur sans voile forcé
+                    animation_id: 0,
+                }
+            } else {
+                AccentPolicy { accent_state: 0, accent_flags: 0, gradient_color: 0, animation_id: 0 }
+            };
+            let mut data = WindowCompositionAttribData {
+                attrib: 19, // WCA_ACCENT_POLICY
+                pv_data: &mut policy as *mut _ as *mut c_void,
+                cb_data: std::mem::size_of::<AccentPolicy>(),
+            };
+            let _ = set_wca(hwnd, &mut data);
+        } else {
+            let backdrop: DWM_SYSTEMBACKDROP_TYPE = if enabled { DWMSBT_TRANSIENTWINDOW } else { DWMSBT_NONE };
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &backdrop as *const DWM_SYSTEMBACKDROP_TYPE as *const _,
+                std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+            );
+        }
     }
 }

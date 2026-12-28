@@ -19,10 +19,7 @@
         "minHeight": 480,
         "center": true,
         "decorations": false,
-        "transparent": true,
-        "windowEffects": {
-          "effects": ["acrylic"]
-        }
+        "transparent": true
       }
     ],
     "security": {
