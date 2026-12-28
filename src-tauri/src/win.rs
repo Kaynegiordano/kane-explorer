@@ -2048,11 +2048,9 @@ pub fn apply_window_glass(hwnd: HWND, enabled: bool, dark: Option<bool>) {
             );
             let mut policy = if !enabled {
                 AccentPolicy { accent_state: 0, accent_flags: 0, gradient_color: 0, animation_id: 0 }
-            } else if zoomed {
-                // En fenêtre maximisée, DWM désactive le flou d'Acrylic SWCA (état 4) :
-                // BlurBehind (état 3) conserve un flou uniforme sur tout l'écran sans laisser passer le fond net.
-                AccentPolicy { accent_state: 3, accent_flags: 2, gradient_color: 0, animation_id: 0 }
             } else {
+                // Toujours utiliser Acrylic SWCA (état 4, flou gaussien pur) en fenêtre normale ET maximisée :
+                // BlurBehind (état 3) ne floute plus sous Windows 11 24H2/26H2 et peint un fond noir/gris opaque.
                 AccentPolicy {
                     accent_state: 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
                     accent_flags: 0,
