@@ -77,16 +77,17 @@ const prefs = {
   dayFrom: store.get('dayFrom', '07:00'),            // thème « selon l'heure » : clair à partir de…
   dayTo: store.get('dayTo', '20:00'),                // …jusqu'à (sombre le reste du temps)
   accent: store.get('accent', ''),                   // '' = couleur d'origine, sinon #rrggbb
+  glass: store.get('glass', 'subtle'),               // subtle (un chouilla transparent) | clear (verre prononcé) | off (opaque)
   density: store.get('density', 'comfortable'),      // comfortable | compact     // images / vidéos : visionneuse de Kane (navigation image par image)
   showHomeRecent: store.get('showHomeRecent', false), // afficher « Activité & fichiers récents » sur l'accueil
 };
 const DEFAULT_OPTIONS = {
   openFolders: 'same', clickMode: 'folders', updateMode: 'notify', startup: 'restore', startPath: '',
-  showExt: true, foldersFirst: true, confirmDelete: false, showHidden: false, showProtected: false, animations: true, viewerOnOpen: true, peek: true, radial: true, guardExplorer: true, archiver: '', theme: 'auto', dayFrom: '07:00', dayTo: '20:00', accent: '', density: 'comfortable', showHomeRecent: false,
+  showExt: true, foldersFirst: true, confirmDelete: false, showHidden: false, showProtected: false, animations: true, viewerOnOpen: true, peek: true, radial: true, guardExplorer: true, archiver: '', theme: 'auto', dayFrom: '07:00', dayTo: '20:00', accent: '', glass: 'subtle', density: 'comfortable', showHomeRecent: false,
 };
 
-/** Apparence : thème, couleur d'accent, densité des lignes. */
-const ACCENTS = [['Bleu', '#4a6cf7'], ['Violet', '#8b5cf6'], ['Rose', '#e0457b'], ['Rouge', '#e5484d'], ['Orange', '#f97316'], ['Vert', '#16a34a'], ['Turquoise', '#0ea5a4']];
+/** Apparence : thème, effet verre (style KaneBar), couleur d'accent, densité des lignes. */
+const ACCENTS = [['Bleu Kane', '#3b88ff'], ['Violet Kane', '#6a5cff'], ['Rose', '#e0457b'], ['Rouge', '#e5484d'], ['Orange', '#f97316'], ['Vert', '#1f9d64'], ['Turquoise', '#0ea5a4']];
 /** Thème réellement appliqué : « selon l'heure » = clair entre dayFrom et dayTo, sombre sinon (la plage peut passer minuit). */
 function resolvedTheme() {
   if (prefs.theme !== 'schedule') return prefs.theme;
@@ -101,9 +102,14 @@ function applyLook() {
   const root = document.documentElement;
   const theme = resolvedTheme();
   if (theme === 'light' || theme === 'dark') root.dataset.theme = theme; else delete root.dataset.theme;
+  const glass = ['subtle', 'clear', 'off'].includes(prefs.glass) ? prefs.glass : 'subtle';
+  root.dataset.glass = glass;
+  const sysDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
+  const isDark = theme === 'dark' ? true : theme === 'light' ? false : sysDark;
+  rawInvoke('sync_window_glass', { enabled: glass !== 'off', dark: isDark }).catch(() => {});
   if (/^#[0-9a-f]{6}$/i.test(prefs.accent)) {
     root.style.setProperty('--accent', prefs.accent);
-    root.style.setProperty('--accent-soft', `color-mix(in srgb, ${prefs.accent} 18%, var(--panel))`);
+    root.style.setProperty('--accent-soft', `color-mix(in srgb, ${prefs.accent} 17%, transparent)`);
   } else {
     root.style.removeProperty('--accent');
     root.style.removeProperty('--accent-soft');
@@ -124,6 +130,7 @@ function applyIconSize() {
   els.content.style.setProperty('--tile-h', TILE_H + 'px');
 }
 applyLook();
+window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener?.('change', () => { if (prefs.theme === 'auto') applyLook(); });
 setInterval(() => { if (prefs.theme === 'schedule') applyLook(); }, 30000); // bascule clair / sombre à l'heure dite
 
 // Fenêtre secondaire (ouverte via « nouvelle fenêtre ») : ne touche pas aux onglets mémorisés
@@ -3054,8 +3061,13 @@ function openOptions() {
       <div class="row-inline" style="padding-left:24px"><span>Clair de</span><input type="time" name="dayFrom" value="${esc(prefs.dayFrom)}"><span>à</span><input type="time" name="dayTo" value="${esc(prefs.dayTo)}"><span style="color:var(--muted)">(sombre le reste du temps)</span></div>
       <div class="row-inline accent-row" style="padding-left:0"><span>Couleur d'accent</span>
         ${ACCENTS.map(([n, c]) => `<button class="swatch${prefs.accent.toLowerCase() === c ? ' on' : ''}" data-accent="${c}" title="${n}" style="background:${c}"></button>`).join('')}
-        <input type="color" name="accentColor" value="${/^#[0-9a-f]{6}$/i.test(prefs.accent) ? prefs.accent : '#4a6cf7'}" title="Couleur personnalisée">
+        <input type="color" name="accentColor" value="${/^#[0-9a-f]{6}$/i.test(prefs.accent) ? prefs.accent : '#3b88ff'}" title="Couleur personnalisée">
         <button class="btn" data-accent="">Par défaut</button></div>
+      <div style="margin-top:6px;font-weight:600;font-size:12.5px;color:var(--muted)">Effet verre &amp; transparence (style KaneBar)</div>
+      ${radio('glass', 'subtle', 'Légèrement transparent (recommandé)')}
+      ${radio('glass', 'clear', 'Verre prononcé (plus translucide)')}
+      ${radio('glass', 'off', 'Opaque (désactiver la transparence)')}
+      <div style="margin-top:6px;font-weight:600;font-size:12.5px;color:var(--muted)">Densité de la liste</div>
       ${radio('density', 'comfortable', 'Lignes aérées')}
       ${radio('density', 'compact', 'Lignes compactes (plus d’éléments à l’écran)')}
     </fieldset>

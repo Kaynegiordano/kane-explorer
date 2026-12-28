@@ -1161,6 +1161,12 @@ fn build_window(label: &str, build: impl FnOnce() -> tauri::Result<WebviewWindow
     let begin = now_ms();
     let w = build();
     CREATING.fetch_sub(1, Ordering::SeqCst);
+    #[cfg(windows)]
+    if let Ok(ref win) = w {
+        if let Ok(h) = win.hwnd() {
+            win::apply_window_glass(h, true, None);
+        }
+    }
     if let Ok(mut b) = WINDOW_BUILDS.lock() {
         b.retain(|(l, _, _)| l != label);
         b.push((label.to_string(), begin, now_ms()));
@@ -1373,6 +1379,7 @@ fn open_window_select(app: &tauri::AppHandle, path: &str, select: Option<&str>) 
             .inner_size(1200.0, 760.0)
             .min_inner_size(720.0, 480.0)
             .decorations(false)
+            .transparent(true)
             .initialization_script(format!("window.__KANE_START__ = {start}; window.__KANE_SELECT__ = {sel};"))
             .build()
     })?;
@@ -3529,6 +3536,16 @@ async fn pdf_save_pages(path: String, pages: Vec<pdf::PdfSaveSpec>, overwrite: O
     .await?
 }
 
+#[tauri::command]
+fn sync_window_glass(window: WebviewWindow, enabled: bool, dark: Option<bool>) {
+    #[cfg(windows)]
+    if let Ok(h) = window.hwnd() {
+        win::apply_window_glass(h, enabled, dark);
+    }
+    #[cfg(not(windows))]
+    let _ = (window, enabled, dark);
+}
+
 #[cfg(windows)]
 #[tauri::command]
 async fn pdf_merge(paths: Vec<String>) -> Result<String, String> {
@@ -4051,7 +4068,8 @@ pub fn run() {
             pdf_info,
             pdf_render_page,
             pdf_save_pages,
-            pdf_merge
+            pdf_merge,
+            sync_window_glass
         ]))
         .build(context)
         .expect("erreur au lancement de Kane Explorer")

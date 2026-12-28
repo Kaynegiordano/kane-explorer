@@ -1927,3 +1927,67 @@ pub fn create_shortcut(target: &str, lnk: &str) -> Result<()> {
         link.cast::<IPersistFile>()?.Save(&HSTRING::from(lnk), true)
     }
 }
+
+/* ---------------- Verre dépoli DWM (style KaneBar) ---------------- */
+
+/// Détecte si Windows utilise le thème sombre pour les applications (`AppsUseLightTheme == 0`).
+pub fn system_uses_dark_theme() -> bool {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let mut val: u32 = 1;
+    let mut sz: u32 = 4;
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut val as *mut u32 as *mut _),
+            Some(&mut sz),
+        )
+        .is_ok()
+    };
+    ok && val == 0
+}
+
+/// Active ou coupe le fond en verre dépoli natif de Windows 11 (Desktop Acrylic `DWMSBT_TRANSIENTWINDOW`)
+/// et synchronise le thème sombre/clair + les coins arrondis avec DWM, sans aucun ralentissement au déplacement.
+pub fn apply_window_glass(hwnd: HWND, enabled: bool, dark: Option<bool>) {
+    use windows::Win32::Graphics::Dwm::{
+        DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
+        DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+        DWMWCP_ROUND, DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
+    };
+    use windows::Win32::UI::Controls::MARGINS;
+
+    let is_dark: u32 = u32::from(dark.unwrap_or_else(system_uses_dark_theme));
+    let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+    let margins = if enabled {
+        MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 }
+    } else {
+        MARGINS { cxLeftWidth: 1, cxRightWidth: 1, cyTopHeight: 1, cyBottomHeight: 1 }
+    };
+    let backdrop: DWM_SYSTEMBACKDROP_TYPE = if enabled { DWMSBT_TRANSIENTWINDOW } else { DWMSBT_NONE };
+
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &is_dark as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const DWM_WINDOW_CORNER_PREFERENCE as *const _,
+            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &backdrop as *const DWM_SYSTEMBACKDROP_TYPE as *const _,
+            std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+        );
+    }
+}
