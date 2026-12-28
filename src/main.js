@@ -77,13 +77,13 @@ const prefs = {
   dayFrom: store.get('dayFrom', '07:00'),            // thème « selon l'heure » : clair à partir de…
   dayTo: store.get('dayTo', '20:00'),                // …jusqu'à (sombre le reste du temps)
   accent: store.get('accent', ''),                   // '' = couleur d'origine, sinon #rrggbb
-  glass: store.get('glass', 'subtle'),               // subtle (un chouilla transparent) | clear (verre prononcé) | off (opaque)
+  glass: store.get('glassMode', 'glass'),            // glass (verre dépoli par défaut) | clear (cristal) | subtle (discret) | off (opaque)
   density: store.get('density', 'comfortable'),      // comfortable | compact     // images / vidéos : visionneuse de Kane (navigation image par image)
   showHomeRecent: store.get('showHomeRecent', false), // afficher « Activité & fichiers récents » sur l'accueil
 };
 const DEFAULT_OPTIONS = {
   openFolders: 'same', clickMode: 'folders', updateMode: 'notify', startup: 'restore', startPath: '',
-  showExt: true, foldersFirst: true, confirmDelete: false, showHidden: false, showProtected: false, animations: true, viewerOnOpen: true, peek: true, radial: true, guardExplorer: true, archiver: '', theme: 'auto', dayFrom: '07:00', dayTo: '20:00', accent: '', glass: 'subtle', density: 'comfortable', showHomeRecent: false,
+  showExt: true, foldersFirst: true, confirmDelete: false, showHidden: false, showProtected: false, animations: true, viewerOnOpen: true, peek: true, radial: true, guardExplorer: true, archiver: '', theme: 'auto', dayFrom: '07:00', dayTo: '20:00', accent: '', glass: 'glass', density: 'comfortable', showHomeRecent: false,
 };
 
 /** Apparence : thème, effet verre (style KaneBar), couleur d'accent, densité des lignes. */
@@ -102,7 +102,7 @@ function applyLook() {
   const root = document.documentElement;
   const theme = resolvedTheme();
   if (theme === 'light' || theme === 'dark') root.dataset.theme = theme; else delete root.dataset.theme;
-  const glass = ['subtle', 'clear', 'off'].includes(prefs.glass) ? prefs.glass : 'subtle';
+  const glass = ['glass', 'clear', 'subtle', 'off'].includes(prefs.glass) ? prefs.glass : 'glass';
   root.dataset.glass = glass;
   const sysDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
   const isDark = theme === 'dark' ? true : theme === 'light' ? false : sysDark;
@@ -136,7 +136,7 @@ setInterval(() => { if (prefs.theme === 'schedule') applyLook(); }, 30000); // b
 // Fenêtre secondaire (ouverte via « nouvelle fenêtre ») : ne touche pas aux onglets mémorisés
 const START_PATH = window.__KANE_START__ || null;
 const isMainWindow = !START_PATH;
-const savePref = (k, v) => { prefs[k] = v; store.set(k, v); };
+const savePref = (k, v) => { prefs[k] = v; store.set(k === 'glass' ? 'glassMode' : k, v); };
 
 const shared = { places: [], drives: [], cut: new Set() };
 
@@ -3063,9 +3063,10 @@ function openOptions() {
         ${ACCENTS.map(([n, c]) => `<button class="swatch${prefs.accent.toLowerCase() === c ? ' on' : ''}" data-accent="${c}" title="${n}" style="background:${c}"></button>`).join('')}
         <input type="color" name="accentColor" value="${/^#[0-9a-f]{6}$/i.test(prefs.accent) ? prefs.accent : '#3b88ff'}" title="Couleur personnalisée">
         <button class="btn" data-accent="">Par défaut</button></div>
-      <div style="margin-top:6px;font-weight:600;font-size:12.5px;color:var(--muted)">Effet verre &amp; transparence (style KaneBar)</div>
-      ${radio('glass', 'subtle', 'Légèrement transparent (recommandé)')}
-      ${radio('glass', 'clear', 'Verre prononcé (plus translucide)')}
+      <div style="margin-top:6px;font-weight:600;font-size:12.5px;color:var(--muted)">Effet verre &amp; flou d’arrière-plan (style KaneBar)</div>
+      ${radio('glass', 'glass', 'Verre dépoli translucide (par défaut)')}
+      ${radio('glass', 'clear', 'Cristal (très transparent)')}
+      ${radio('glass', 'subtle', 'Verre discret (plus dense)')}
       ${radio('glass', 'off', 'Opaque (désactiver la transparence)')}
       <div style="margin-top:6px;font-weight:600;font-size:12.5px;color:var(--muted)">Densité de la liste</div>
       ${radio('density', 'comfortable', 'Lignes aérées')}

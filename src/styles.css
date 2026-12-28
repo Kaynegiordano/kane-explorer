@@ -16,37 +16,46 @@
 }
 
 :root {
-  /* KaneOS 5 « Givre » (inspiré de KaneBar) : verre dépoli clair légèrement translucide + encre ardoise */
-  --bg: rgba(238, 243, 251, .76);
-  --panel: rgba(249, 251, 255, .85);
-  --sidebar: rgba(240, 245, 252, .72);
-  --card: rgba(255, 255, 255, .70);
-  --well: rgba(18, 24, 38, .055);
-  --track: rgba(18, 24, 38, .072);
-  --raised: rgba(255, 255, 255, .92);
-  --popover: rgba(248, 250, 254, .88);
-  --text: #121826;
-  --muted: #4d5a6e;
-  --border: rgba(18, 24, 38, .095);
-  --rim: rgba(255, 255, 255, .84);
-  --hover: rgba(18, 24, 38, .055);
+  /* KaneOS 5 « Givre Verre » (inspiré de KaneBar) : vrai verre dépoli translucide laissant voir le flou dessous */
+  --bg: rgba(238, 244, 253, .24);
+  --panel: rgba(248, 251, 255, .32);
+  --sidebar: rgba(235, 242, 253, .14);
+  --card: rgba(255, 255, 255, .44);
+  --well: rgba(18, 24, 38, .068);
+  --track: rgba(18, 24, 38, .082);
+  --raised: rgba(255, 255, 255, .68);
+  --popover: rgba(246, 250, 255, .74);
+  --text: #101624;
+  --muted: rgba(18, 26, 40, .72);
+  --border: rgba(18, 24, 38, .105);
+  --rim: rgba(255, 255, 255, .78);
+  --hover: rgba(18, 24, 38, .065);
   --accent: #2b74eb;
-  --accent-soft: rgba(43, 116, 235, .13);
+  --accent-soft: rgba(43, 116, 235, .15);
   --danger: #dc2626;
-  --shadow: 0 16px 40px rgba(18, 24, 38, .15), 0 2px 8px rgba(18, 24, 38, .06);
+  --shadow: 0 16px 40px rgba(18, 24, 38, .16), 0 2px 8px rgba(18, 24, 38, .07);
   --radius: 11px;
   --page: #ffffff;
   --page-fold: #eef2f8;
   --page-line: #b9c3d4;
-  --code-bg: rgba(244, 247, 252, .84);
+  --code-bg: rgba(244, 247, 252, .62);
   color-scheme: light;
 }
 
 :root[data-glass="clear"] {
-  --bg: rgba(238, 243, 251, .60);
-  --panel: rgba(249, 251, 255, .70);
-  --sidebar: rgba(240, 245, 252, .54);
-  --card: rgba(255, 255, 255, .58);
+  --bg: rgba(238, 244, 253, .10);
+  --panel: rgba(248, 251, 255, .14);
+  --sidebar: rgba(235, 242, 253, .03);
+  --card: rgba(255, 255, 255, .30);
+  --raised: rgba(255, 255, 255, .54);
+}
+
+:root[data-glass="subtle"] {
+  --bg: rgba(238, 243, 251, .56);
+  --panel: rgba(249, 251, 255, .68);
+  --sidebar: rgba(240, 245, 252, .50);
+  --card: rgba(255, 255, 255, .60);
+  --raised: rgba(255, 255, 255, .86);
 }
 
 :root[data-glass="off"] {
@@ -54,89 +63,107 @@
   --panel: #ffffff;
   --sidebar: #f4f7fc;
   --card: #ffffff;
+  --raised: #ffffff;
   --popover: #ffffff;
+  --muted: #4d5a6e;
   --code-bg: #f4f7fb;
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    /* KaneBar « Liquid Glass » : verre ardoise sombre légèrement translucide + reflets spéculaires */
-    --bg: rgba(16, 22, 32, .72);
-    --panel: rgba(23, 30, 42, .81);
-    --sidebar: rgba(15, 20, 30, .64);
-    --card: rgba(255, 255, 255, .068);
-    --well: rgba(6, 10, 16, .40);
-    --track: rgba(255, 255, 255, .095);
-    --raised: rgba(255, 255, 255, .135);
-    --popover: rgba(22, 29, 41, .86);
+    /* KaneBar « Liquid Glass » : verre ardoise sombre translucide + flou DWM et reflets spéculaires */
+    --bg: rgba(14, 20, 31, .24);
+    --panel: rgba(18, 25, 38, .34);
+    --sidebar: rgba(12, 17, 28, .16);
+    --card: rgba(255, 255, 255, .072);
+    --well: rgba(4, 8, 15, .36);
+    --track: rgba(255, 255, 255, .10);
+    --raised: rgba(255, 255, 255, .14);
+    --popover: rgba(18, 24, 36, .74);
     --text: #f4f7fb;
-    --muted: #96a5ba;
-    --border: rgba(255, 255, 255, .11);
-    --rim: rgba(255, 255, 255, .17);
-    --hover: rgba(255, 255, 255, .08);
+    --muted: rgba(198, 210, 226, .78);
+    --border: rgba(255, 255, 255, .125);
+    --rim: rgba(255, 255, 255, .22);
+    --hover: rgba(255, 255, 255, .09);
     --accent: #3b88ff;
-    --accent-soft: rgba(59, 136, 255, .18);
+    --accent-soft: rgba(59, 136, 255, .20);
     --danger: #e5484d;
     --shadow: 0 18px 44px rgba(0, 0, 0, .54), 0 2px 10px rgba(0, 0, 0, .28);
     --page: #242b38;
     --page-fold: #2e3747;
     --page-line: #495366;
-    --code-bg: rgba(12, 16, 24, .74);
+    --code-bg: rgba(10, 14, 22, .56);
     color-scheme: dark;
   }
   :root:not([data-theme="light"])[data-glass="clear"] {
-    --bg: rgba(16, 22, 32, .56);
+    --bg: rgba(14, 20, 31, .10);
+    --panel: rgba(18, 25, 38, .16);
+    --sidebar: rgba(12, 17, 28, .05);
+    --card: rgba(255, 255, 255, .058);
+  }
+  :root:not([data-theme="light"])[data-glass="subtle"] {
+    --bg: rgba(16, 22, 32, .54);
     --panel: rgba(23, 30, 42, .66);
     --sidebar: rgba(15, 20, 30, .48);
-    --card: rgba(255, 255, 255, .06);
+    --card: rgba(255, 255, 255, .068);
   }
   :root:not([data-theme="light"])[data-glass="off"] {
     --bg: #0f141d;
     --panel: #171e2b;
     --sidebar: #121822;
     --card: #1d2534;
+    --raised: #232c3d;
     --popover: #1a2230;
+    --muted: #96a5ba;
     --code-bg: #10141c;
   }
 }
 
 /* Thème choisi dans les Options (Apparence) : prioritaire sur le réglage de Windows */
 :root[data-theme="dark"] {
-  --bg: rgba(16, 22, 32, .72);
-  --panel: rgba(23, 30, 42, .81);
-  --sidebar: rgba(15, 20, 30, .64);
-  --card: rgba(255, 255, 255, .068);
-  --well: rgba(6, 10, 16, .40);
-  --track: rgba(255, 255, 255, .095);
-  --raised: rgba(255, 255, 255, .135);
-  --popover: rgba(22, 29, 41, .86);
+  --bg: rgba(14, 20, 31, .24);
+  --panel: rgba(18, 25, 38, .34);
+  --sidebar: rgba(12, 17, 28, .16);
+  --card: rgba(255, 255, 255, .072);
+  --well: rgba(4, 8, 15, .36);
+  --track: rgba(255, 255, 255, .10);
+  --raised: rgba(255, 255, 255, .14);
+  --popover: rgba(18, 24, 36, .74);
   --text: #f4f7fb;
-  --muted: #96a5ba;
-  --border: rgba(255, 255, 255, .11);
-  --rim: rgba(255, 255, 255, .17);
-  --hover: rgba(255, 255, 255, .08);
+  --muted: rgba(198, 210, 226, .78);
+  --border: rgba(255, 255, 255, .125);
+  --rim: rgba(255, 255, 255, .22);
+  --hover: rgba(255, 255, 255, .09);
   --accent: #3b88ff;
-  --accent-soft: rgba(59, 136, 255, .18);
+  --accent-soft: rgba(59, 136, 255, .20);
   --danger: #e5484d;
   --shadow: 0 18px 44px rgba(0, 0, 0, .54), 0 2px 10px rgba(0, 0, 0, .28);
   --page: #242b38;
   --page-fold: #2e3747;
   --page-line: #495366;
-  --code-bg: rgba(12, 16, 24, .74);
+  --code-bg: rgba(10, 14, 22, .56);
   color-scheme: dark;
 }
 :root[data-theme="dark"][data-glass="clear"] {
-  --bg: rgba(16, 22, 32, .56);
+  --bg: rgba(14, 20, 31, .10);
+  --panel: rgba(18, 25, 38, .16);
+  --sidebar: rgba(12, 17, 28, .05);
+  --card: rgba(255, 255, 255, .058);
+}
+:root[data-theme="dark"][data-glass="subtle"] {
+  --bg: rgba(16, 22, 32, .54);
   --panel: rgba(23, 30, 42, .66);
   --sidebar: rgba(15, 20, 30, .48);
-  --card: rgba(255, 255, 255, .06);
+  --card: rgba(255, 255, 255, .068);
 }
 :root[data-theme="dark"][data-glass="off"] {
   --bg: #0f141d;
   --panel: #171e2b;
   --sidebar: #121822;
   --card: #1d2534;
+  --raised: #232c3d;
   --popover: #1a2230;
+  --muted: #96a5ba;
   --code-bg: #10141c;
 }
 
@@ -164,9 +191,9 @@ button:focus-visible, .content:focus-visible, input:focus-visible {
 svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
 svg.ficon { stroke: none; }
 
-/* ---------- Barre latérale (verre KaneBar) ---------- */
+/* ---------- Barre latérale (verre KaneBar sans surcouche opaque) ---------- */
 .sidebar {
-  background: linear-gradient(180deg, color-mix(in srgb, #fff 7%, var(--sidebar)), var(--sidebar));
+  background: linear-gradient(180deg, rgba(255, 255, 255, .08), transparent 160px), var(--sidebar);
   border-right: 1px solid var(--border);
   box-shadow: inset 0 1px 0 var(--rim);
   display: flex;
@@ -195,7 +222,7 @@ svg.ficon { stroke: none; }
 /* ---------- Zone principale ---------- */
 main {
   display: flex; flex-direction: column; min-width: 0; min-height: 0;
-  background: linear-gradient(180deg, color-mix(in srgb, #fff 4%, var(--panel)), var(--panel));
+  background: linear-gradient(180deg, rgba(255, 255, 255, .05), transparent 140px), var(--panel);
   box-shadow: inset 0 1px 0 var(--rim);
 }
 
