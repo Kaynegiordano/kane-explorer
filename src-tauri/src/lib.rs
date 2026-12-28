@@ -3916,6 +3916,12 @@ pub fn run() {
         .on_window_event(|window, event| main_task(format!("évènement de fenêtre {event:?}").chars().take(80).collect::<String>(), || {
             // Raccourcis de secours actifs seulement quand une fenêtre de Kane est au premier plan
             #[cfg(windows)]
+            if let tauri::WindowEvent::Resized(_) = event {
+                if let Ok(h) = window.hwnd() {
+                    win::refresh_window_glass_on_resize(h);
+                }
+            }
+            #[cfg(windows)]
             if let tauri::WindowEvent::Focused(on) = event {
                 if *on {
                     win::hotkeys_active(true);
@@ -3956,6 +3962,9 @@ pub fn run() {
             if let tauri::WindowEvent::Destroyed = event {
                 #[cfg(windows)]
                 {
+                    if let Ok(h) = window.hwnd() {
+                        win::forget_window_glass(h);
+                    }
                     let _ = win::native_preview_close();
                     dropstage::purge_dead();
                 }

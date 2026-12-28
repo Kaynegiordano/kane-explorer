@@ -16,46 +16,46 @@
 }
 
 :root {
-  /* KaneOS 5 « Givre Verre » (inspiré de KaneBar) : verre dépoli très translucide sur flou Acrylic pur */
-  --bg: rgba(240, 246, 255, .30);
-  --panel: rgba(248, 251, 255, .38);
-  --sidebar: rgba(236, 243, 255, .26);
-  --card: rgba(255, 255, 255, .38);
-  --well: rgba(14, 22, 38, .085);
-  --track: rgba(14, 22, 38, .105);
-  --raised: rgba(255, 255, 255, .60);
-  --popover: rgba(248, 251, 255, .74);
-  --text: #0a101d;
-  --muted: rgba(12, 20, 34, .78);
-  --border: rgba(14, 22, 38, .13);
-  --rim: rgba(255, 255, 255, .76);
-  --hover: rgba(14, 22, 38, .085);
+  /* KaneOS 5 « Givre Verre » (inspiré de KaneBar) : verre dépoli équilibré, lumineux et lisible */
+  --bg: rgba(240, 246, 255, .60);
+  --panel: rgba(248, 251, 255, .68);
+  --sidebar: rgba(238, 244, 253, .56);
+  --card: rgba(255, 255, 255, .62);
+  --well: rgba(14, 22, 38, .072);
+  --track: rgba(14, 22, 38, .092);
+  --raised: rgba(255, 255, 255, .82);
+  --popover: rgba(248, 251, 255, .84);
+  --text: #0c1322;
+  --muted: rgba(16, 24, 40, .74);
+  --border: rgba(14, 22, 38, .115);
+  --rim: rgba(255, 255, 255, .80);
+  --hover: rgba(14, 22, 38, .07);
   --accent: #2b74eb;
-  --accent-soft: rgba(43, 116, 235, .17);
+  --accent-soft: rgba(43, 116, 235, .16);
   --danger: #dc2626;
   --shadow: 0 16px 40px rgba(18, 24, 38, .18), 0 2px 8px rgba(18, 24, 38, .08);
   --radius: 11px;
   --page: #ffffff;
   --page-fold: #eef2f8;
   --page-line: #b9c3d4;
-  --code-bg: rgba(244, 247, 252, .62);
+  --code-bg: rgba(244, 247, 252, .72);
   color-scheme: light;
 }
 
 :root[data-glass="clear"] {
-  --bg: rgba(240, 246, 255, .16);
-  --panel: rgba(248, 251, 255, .22);
-  --sidebar: rgba(236, 243, 255, .13);
-  --card: rgba(255, 255, 255, .24);
-  --raised: rgba(255, 255, 255, .44);
+  --bg: rgba(240, 246, 255, .38);
+  --panel: rgba(248, 251, 255, .46);
+  --sidebar: rgba(236, 243, 255, .34);
+  --card: rgba(255, 255, 255, .44);
+  --raised: rgba(255, 255, 255, .66);
 }
 
 :root[data-glass="subtle"] {
-  --bg: rgba(238, 243, 251, .64);
-  --panel: rgba(249, 251, 255, .74);
-  --sidebar: rgba(240, 245, 252, .60);
-  --card: rgba(255, 255, 255, .64);
-  --raised: rgba(255, 255, 255, .86);
+  --bg: rgba(238, 243, 251, .78);
+  --panel: rgba(249, 251, 255, .86);
+  --sidebar: rgba(240, 245, 252, .76);
+  --card: rgba(255, 255, 255, .78);
+  --raised: rgba(255, 255, 255, .92);
 }
 
 :root[data-glass="off"] {
@@ -71,20 +71,20 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    /* KaneBar « Liquid Glass » : verre ardoise sombre très translucide sur flou Acrylic pur */
-    --bg: rgba(12, 18, 29, .30);
-    --panel: rgba(15, 21, 34, .38);
-    --sidebar: rgba(10, 15, 25, .26);
+    /* KaneBar « Liquid Glass » : verre ardoise sombre équilibré, lumineux et lisible */
+    --bg: rgba(13, 19, 30, .58);
+    --panel: rgba(16, 22, 34, .66);
+    --sidebar: rgba(12, 17, 27, .54);
     --card: rgba(255, 255, 255, .085);
     --well: rgba(4, 8, 15, .34);
     --track: rgba(255, 255, 255, .12);
-    --raised: rgba(255, 255, 255, .16);
-    --popover: rgba(16, 22, 34, .76);
+    --raised: rgba(255, 255, 255, .17);
+    --popover: rgba(16, 22, 34, .84);
     --text: #f6f8fc;
-    --muted: rgba(212, 222, 238, .82);
-    --border: rgba(255, 255, 255, .14);
+    --muted: rgba(206, 217, 234, .80);
+    --border: rgba(255, 255, 255, .135);
     --rim: rgba(255, 255, 255, .24);
-    --hover: rgba(255, 255, 255, .10);
+    --hover: rgba(255, 255, 255, .095);
     --accent: #3b88ff;
     --accent-soft: rgba(59, 136, 255, .22);
     --danger: #e5484d;
@@ -92,20 +92,20 @@
     --page: #242b38;
     --page-fold: #2e3747;
     --page-line: #495366;
-    --code-bg: rgba(10, 14, 22, .56);
+    --code-bg: rgba(10, 14, 22, .68);
     color-scheme: dark;
   }
   :root:not([data-theme="light"])[data-glass="clear"] {
-    --bg: rgba(12, 18, 29, .16);
-    --panel: rgba(15, 21, 34, .22);
-    --sidebar: rgba(10, 15, 25, .13);
-    --card: rgba(255, 255, 255, .065);
-    --raised: rgba(255, 255, 255, .13);
+    --bg: rgba(12, 18, 29, .38);
+    --panel: rgba(15, 21, 34, .46);
+    --sidebar: rgba(10, 15, 25, .34);
+    --card: rgba(255, 255, 255, .07);
+    --raised: rgba(255, 255, 255, .15);
   }
   :root:not([data-theme="light"])[data-glass="subtle"] {
-    --bg: rgba(16, 22, 32, .62);
-    --panel: rgba(21, 28, 40, .74);
-    --sidebar: rgba(14, 19, 29, .58);
+    --bg: rgba(16, 22, 32, .78);
+    --panel: rgba(21, 28, 40, .86);
+    --sidebar: rgba(14, 19, 29, .76);
     --card: rgba(255, 255, 255, .085);
   }
   :root:not([data-theme="light"])[data-glass="off"] {
@@ -122,19 +122,19 @@
 
 /* Thème choisi dans les Options (Apparence) : prioritaire sur le réglage de Windows */
 :root[data-theme="dark"] {
-  --bg: rgba(12, 18, 29, .30);
-  --panel: rgba(15, 21, 34, .38);
-  --sidebar: rgba(10, 15, 25, .26);
+  --bg: rgba(13, 19, 30, .58);
+  --panel: rgba(16, 22, 34, .66);
+  --sidebar: rgba(12, 17, 27, .54);
   --card: rgba(255, 255, 255, .085);
   --well: rgba(4, 8, 15, .34);
   --track: rgba(255, 255, 255, .12);
-  --raised: rgba(255, 255, 255, .16);
-  --popover: rgba(16, 22, 34, .76);
+  --raised: rgba(255, 255, 255, .17);
+  --popover: rgba(16, 22, 34, .84);
   --text: #f6f8fc;
-  --muted: rgba(212, 222, 238, .82);
-  --border: rgba(255, 255, 255, .14);
+  --muted: rgba(206, 217, 234, .80);
+  --border: rgba(255, 255, 255, .135);
   --rim: rgba(255, 255, 255, .24);
-  --hover: rgba(255, 255, 255, .10);
+  --hover: rgba(255, 255, 255, .095);
   --accent: #3b88ff;
   --accent-soft: rgba(59, 136, 255, .22);
   --danger: #e5484d;
@@ -142,20 +142,20 @@
   --page: #242b38;
   --page-fold: #2e3747;
   --page-line: #495366;
-  --code-bg: rgba(10, 14, 22, .56);
+  --code-bg: rgba(10, 14, 22, .68);
   color-scheme: dark;
 }
 :root[data-theme="dark"][data-glass="clear"] {
-  --bg: rgba(12, 18, 29, .16);
-  --panel: rgba(15, 21, 34, .22);
-  --sidebar: rgba(10, 15, 25, .13);
-  --card: rgba(255, 255, 255, .065);
-  --raised: rgba(255, 255, 255, .13);
+  --bg: rgba(12, 18, 29, .38);
+  --panel: rgba(15, 21, 34, .46);
+  --sidebar: rgba(10, 15, 25, .34);
+  --card: rgba(255, 255, 255, .07);
+  --raised: rgba(255, 255, 255, .15);
 }
 :root[data-theme="dark"][data-glass="subtle"] {
-  --bg: rgba(16, 22, 32, .62);
-  --panel: rgba(21, 28, 40, .74);
-  --sidebar: rgba(14, 19, 29, .58);
+  --bg: rgba(16, 22, 32, .78);
+  --panel: rgba(21, 28, 40, .86);
+  --sidebar: rgba(14, 19, 29, .76);
   --card: rgba(255, 255, 255, .085);
 }
 :root[data-theme="dark"][data-glass="off"] {

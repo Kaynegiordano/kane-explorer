@@ -1961,8 +1961,22 @@ pub fn system_uses_dark_theme() -> bool {
     ok && val == 0
 }
 
-/// Active ou coupe le fond en verre dépoli translucide (Acrylic `SetWindowCompositionAttribute` sans voile opaque
-/// Microsoft, reste translucide même fenêtre inactive, avec coins arrondis natifs Windows 11).
+#[derive(Clone, Copy)]
+struct GlassState {
+    enabled: bool,
+    dark: Option<bool>,
+    zoomed: bool,
+}
+
+fn glass_states() -> &'static std::sync::Mutex<std::collections::HashMap<isize, GlassState>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<isize, GlassState>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Active ou coupe le fond en verre dépoli translucide (Acrylic SWCA sans voile opaque Microsoft en fenêtre
+/// normale, bascule automatique sur BlurBehind SWCA en fenêtre agrandie/maximisée car DWM coupe Acrylic en mode
+/// `WS_MAXIMIZE`). Reste translucide même fenêtre inactive, avec coins arrondis natifs Windows 11.
 pub fn apply_window_glass(hwnd: HWND, enabled: bool, dark: Option<bool>) {
     use std::ffi::c_void;
     use std::sync::OnceLock;
@@ -1996,6 +2010,11 @@ pub fn apply_window_glass(hwnd: HWND, enabled: bool, dark: Option<bool>) {
         Some(std::mem::transmute::<_, SwcaFn>(proc))
     });
 
+    let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
+    if let Ok(mut map) = glass_states().lock() {
+        map.insert(hwnd.0 as isize, GlassState { enabled, dark, zoomed });
+    }
+
     let is_dark: u32 = u32::from(dark.unwrap_or_else(system_uses_dark_theme));
     let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
     let margins = if enabled {
@@ -2020,8 +2039,6 @@ pub fn apply_window_glass(hwnd: HWND, enabled: bool, dark: Option<bool>) {
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
 
         if let Some(set_wca) = swca {
-            // Coupe le backdrop système (qui impose un voile opaque ~72 % en clair et gris uni hors focus)
-            // pour laisser Acrylic SWCA fournir un vrai flou gaussien pur, teinté exclusivement par le CSS.
             let none: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_NONE;
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -2029,15 +2046,19 @@ pub fn apply_window_glass(hwnd: HWND, enabled: bool, dark: Option<bool>) {
                 &none as *const DWM_SYSTEMBACKDROP_TYPE as *const _,
                 std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
             );
-            let mut policy = if enabled {
+            let mut policy = if !enabled {
+                AccentPolicy { accent_state: 0, accent_flags: 0, gradient_color: 0, animation_id: 0 }
+            } else if zoomed {
+                // En fenêtre maximisée, DWM désactive le flou d'Acrylic SWCA (état 4) :
+                // BlurBehind (état 3) conserve un flou uniforme sur tout l'écran sans laisser passer le fond net.
+                AccentPolicy { accent_state: 3, accent_flags: 2, gradient_color: 0, animation_id: 0 }
+            } else {
                 AccentPolicy {
                     accent_state: 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
                     accent_flags: 0,
-                    gradient_color: 0x01FF_FFFF, // alpha minimal 1/255 : flou pur sans voile forcé
+                    gradient_color: 0x01FF_FFFF, // alpha minimal 1/255 : flou gaussien pur teinté par le CSS
                     animation_id: 0,
                 }
-            } else {
-                AccentPolicy { accent_state: 0, accent_flags: 0, gradient_color: 0, animation_id: 0 }
             };
             let mut data = WindowCompositionAttribData {
                 attrib: 19, // WCA_ACCENT_POLICY
@@ -2054,5 +2075,25 @@ pub fn apply_window_glass(hwnd: HWND, enabled: bool, dark: Option<bool>) {
                 std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
             );
         }
+    }
+}
+
+/// Maintient le flou d'arrière-plan lors d'un agrandissement ou d'une restauration de la fenêtre.
+pub fn refresh_window_glass_on_resize(hwnd: HWND) {
+    let state = glass_states().lock().ok().and_then(|m| m.get(&(hwnd.0 as isize)).copied());
+    let Some(st) = state else { return };
+    if !st.enabled {
+        return;
+    }
+    let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
+    if zoomed != st.zoomed {
+        apply_window_glass(hwnd, st.enabled, st.dark);
+    }
+}
+
+/// Nettoie l'état verre d'une fenêtre fermée.
+pub fn forget_window_glass(hwnd: HWND) {
+    if let Ok(mut map) = glass_states().lock() {
+        map.remove(&(hwnd.0 as isize));
     }
 }
