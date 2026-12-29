@@ -15,6 +15,7 @@ mod columns;
 mod extras;
 mod fsx;
 mod archive;
+mod pulse;
 mod upscale;
 mod imgtools;
 mod heif;

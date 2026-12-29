@@ -16,6 +16,11 @@ static COPY_LOCK: Mutex<()> = Mutex::new(());
 const SHOW_AFTER: Duration = Duration::from_millis(450);
 /// Fréquence maximale des mises à jour envoyées à la page.
 const EVERY: Duration = Duration::from_millis(120);
+/// Seuil avant d'émettre une Live Activity KanePulse (copies longues > 1 s).
+const PULSE_AFTER: Duration = Duration::from_secs(1);
+const PULSE_EVERY: Duration = Duration::from_millis(300);
+const PULSE_KEY: &str = "kane-explorer-copy";
+const PULSE_ACCENT: &str = "#3b82f6";
 
 #[derive(Clone, Default)]
 pub struct Progress {
@@ -105,11 +110,15 @@ fn expand(src: &Path, dst: &Path, mv: bool, jobs: &mut Vec<Job>, emptied: &mut V
 struct Ctx<'a> {
     started: Instant,
     last_emit: Instant,
+    last_pulse: Instant,
     base: u64,
     p: Progress,
     window: (Instant, u64),
     emit: &'a mut dyn FnMut(&Progress),
     shown: bool,
+    pulse_shown: bool,
+    mv: bool,
+    dest_hint: Option<String>,
 }
 
 impl Ctx<'_> {
@@ -122,6 +131,39 @@ impl Ctx<'_> {
             let inst = (self.p.done.saturating_sub(self.window.1)) as f64 / dt;
             self.p.bps = if self.p.bps == 0.0 { inst } else { self.p.bps * 0.6 + inst * 0.4 };
             self.window = (now, self.p.done);
+        }
+        if now.duration_since(self.started) >= PULSE_AFTER && (force || now.duration_since(self.last_pulse) >= PULSE_EVERY) {
+            self.last_pulse = now;
+            self.pulse_shown = true;
+            let progress = if self.p.total > 0 {
+                Some((self.p.done as f64 / self.p.total as f64).clamp(0.0, 1.0))
+            } else if self.p.files_total > 0 {
+                Some((self.p.files_done as f64 / self.p.files_total as f64).clamp(0.0, 1.0))
+            } else {
+                None
+            };
+            let eta_s = if self.p.bps > 1.0 && self.p.total > self.p.done {
+                Some(((self.p.total - self.p.done) as f64 / self.p.bps).round() as u64)
+            } else {
+                None
+            };
+            let detail = if self.p.file.is_empty() {
+                format!("{}/{} fichier(s)", self.p.files_done, self.p.files_total)
+            } else {
+                format!("{} ({}/{})", self.p.file, self.p.files_done, self.p.files_total)
+            };
+            crate::pulse::emit(PULSE_KEY, &crate::pulse::Activity {
+                id: PULSE_KEY,
+                app: "Kane Explorer",
+                title: if self.mv { "Déplacement de fichiers" } else { "Copie de fichiers" },
+                detail: &detail,
+                progress,
+                eta_s,
+                output_path: self.dest_hint.as_deref(),
+                accent: Some(PULSE_ACCENT),
+                done: false,
+                ttl_s: 15,
+            });
         }
         if now.duration_since(self.started) < SHOW_AFTER && !force {
             return;
@@ -191,15 +233,20 @@ pub fn run(ops: &[(String, String, Option<String>)], mv: bool, emit: &mut dyn Fn
         expand(src, &Path::new(dest_dir).join(final_name), mv, &mut jobs, &mut emptied, &mut out.failed, &mut total);
     }
     let files_total = jobs.iter().filter(|j| matches!(j, Job::File { .. })).count();
+    let dest_hint = ops.first().map(|(_, d, _)| d.clone());
     let now = Instant::now();
     let mut ctx = Ctx {
         started: now,
         last_emit: now - EVERY,
+        last_pulse: now - PULSE_EVERY,
         base: 0,
         p: Progress { total, files_total, ..Default::default() },
         window: (now, 0),
         emit,
         shown: false,
+        pulse_shown: false,
+        mv,
+        dest_hint,
     };
     let mut jobs = jobs.into_iter();
     for job in jobs.by_ref() {
@@ -268,6 +315,26 @@ pub fn run(ops: &[(String, String, Option<String>)], mv: bool, emit: &mut dyn Fn
     }
     if ctx.shown {
         ctx.tick(0, true);
+    }
+    if ctx.pulse_shown {
+        if !out.cancelled && out.failed.is_empty() {
+            let target = out.files.first().map(String::as_str).or(ctx.dest_hint.as_deref());
+            let detail = format!("{} élément(s) {}", out.copied, if mv { "déplacé(s)" } else { "copié(s)" });
+            crate::pulse::emit(PULSE_KEY, &crate::pulse::Activity {
+                id: PULSE_KEY,
+                app: "Kane Explorer",
+                title: if mv { "Déplacement terminé" } else { "Copie terminée" },
+                detail: &detail,
+                progress: Some(1.0),
+                eta_s: Some(0),
+                output_path: target,
+                accent: Some(PULSE_ACCENT),
+                done: true,
+                ttl_s: 8,
+            });
+        } else {
+            crate::pulse::clear(PULSE_KEY);
+        }
     }
     out.shown = ctx.shown;
     out

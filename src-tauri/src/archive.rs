@@ -25,6 +25,96 @@ pub const CANCELLED: &str = "ANNULE";
 const NO_PASSWORD: &str = "-pKANE-SANS-MOT-DE-PASSE";
 /// Suffixe des dossiers d'extraction provisoires (seuls dossiers que `discard` accepte de supprimer).
 pub const STAGING_SUFFIX: &str = "(extraction en cours)";
+const PULSE_KEY: &str = "kane-explorer-archive";
+const PULSE_ACCENT: &str = "#8b5cf6";
+const PULSE_AFTER: Duration = Duration::from_secs(1);
+const PULSE_EVERY: Duration = Duration::from_millis(300);
+
+struct ArchivePulse {
+    started: Instant,
+    last_emit: Instant,
+    emitted: bool,
+    finished: bool,
+    id: String,
+    title: String,
+    fallback_detail: String,
+    output_path: Option<String>,
+}
+
+impl ArchivePulse {
+    fn new(job: u64, title: &str, fallback_detail: String, output_path: Option<String>) -> Self {
+        let now = Instant::now();
+        Self {
+            started: now,
+            last_emit: now.checked_sub(PULSE_EVERY).unwrap_or(now),
+            emitted: false,
+            finished: false,
+            id: format!("kane-explorer-archive-{job}"),
+            title: title.to_string(),
+            fallback_detail,
+            output_path,
+        }
+    }
+
+    fn on_progress(&mut self, pct: u32, file: &str) {
+        let elapsed = self.started.elapsed();
+        if elapsed < PULSE_AFTER || self.last_emit.elapsed() < PULSE_EVERY {
+            return;
+        }
+        self.last_emit = Instant::now();
+        self.emitted = true;
+        let pct_clamped = pct.min(100);
+        let eta_s = if pct_clamped > 0 && pct_clamped < 100 {
+            Some((elapsed.as_secs_f64() * (100 - pct_clamped) as f64 / pct_clamped as f64).round() as u64)
+        } else {
+            None
+        };
+        let detail = if file.trim().is_empty() {
+            format!("{} · {} %", self.fallback_detail, pct_clamped)
+        } else {
+            format!("{} ({} %)", file.trim(), pct_clamped)
+        };
+        crate::pulse::emit(PULSE_KEY, &crate::pulse::Activity {
+            id: &self.id,
+            app: "Kane Explorer",
+            title: &self.title,
+            detail: &detail,
+            progress: Some(pct_clamped as f64 / 100.0),
+            eta_s,
+            output_path: self.output_path.as_deref(),
+            accent: Some(PULSE_ACCENT),
+            done: false,
+            ttl_s: 20,
+        });
+    }
+
+    fn finish(&mut self, done_title: &str) {
+        self.finished = true;
+        if !self.emitted {
+            return;
+        }
+        crate::pulse::emit(PULSE_KEY, &crate::pulse::Activity {
+            id: &self.id,
+            app: "Kane Explorer",
+            title: done_title,
+            detail: &self.fallback_detail,
+            progress: Some(1.0),
+            eta_s: Some(0),
+            output_path: self.output_path.as_deref(),
+            accent: Some(PULSE_ACCENT),
+            done: true,
+            ttl_s: 8,
+        });
+    }
+}
+
+impl Drop for ArchivePulse {
+    fn drop(&mut self) {
+        if self.emitted && !self.finished {
+            crate::pulse::clear(PULSE_KEY);
+        }
+    }
+}
 
 static RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static SEVEN: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -556,13 +646,25 @@ pub fn extract(job: u64, archive: &str, names: &[String], dest: &str, pw: Option
         }
         vec![Stage { cmd: a, out: Out::Progress, err_progress: false }]
     };
-    let r = run(job, stages, progress)?;
+    let arch_name = Path::new(archive).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Archive".into());
+    let mut pulse = ArchivePulse::new(job, "Extraction d'archive", arch_name, Some(dest.to_string()));
+    let mut wrapped = |pct: u32, file: &str| {
+        pulse.on_progress(pct, file);
+        progress(pct, file);
+    };
+    let r = run(job, stages, &mut wrapped)?;
     if r.cancelled {
         return Err(CANCELLED.into());
     }
     match r.worst() {
-        0 => Ok(None),
-        1 => Ok(Some(explain(&r.stderr))),
+        0 => {
+            pulse.finish("Extraction terminée");
+            Ok(None)
+        }
+        1 => {
+            pulse.finish("Extraction terminée");
+            Ok(Some(explain(&r.stderr)))
+        }
         _ => Err(explain(&r.stderr)),
     }
 }
@@ -703,7 +805,13 @@ pub fn create(job: u64, paths: &[String], out: &str, format: &str, progress: &mu
         a.arg("-mcu=on"); // noms non ASCII en UTF-8 (lus correctement par Windows, 7-Zip, macOS…)
     }
     a.args(["-bso0", "-bsp1", "-bb0", "-spd", "-ssw"]).arg(out).arg(list.arg()).current_dir(&parent);
-    let r = run(job, vec![Stage { cmd: a, out: Out::Progress, err_progress: false }], progress);
+    let out_name = Path::new(out).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Archive".into());
+    let mut pulse = ArchivePulse::new(job, "Compression d'archive", out_name, Some(out.to_string()));
+    let mut wrapped = |pct: u32, file: &str| {
+        pulse.on_progress(pct, file);
+        progress(pct, file);
+    };
+    let r = run(job, vec![Stage { cmd: a, out: Out::Progress, err_progress: false }], &mut wrapped);
     let r = match r {
         Ok(r) => r,
         Err(e) => {
@@ -715,6 +823,7 @@ pub fn create(job: u64, paths: &[String], out: &str, format: &str, progress: &mu
         let _ = std::fs::remove_file(out);
         return Err(if r.cancelled { CANCELLED.into() } else { explain(&r.stderr) });
     }
+    pulse.finish("Compression terminée");
     Ok(if r.worst() == 1 { Some(explain(&r.stderr)) } else { None })
 }
 
