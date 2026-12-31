@@ -18,24 +18,32 @@ function peekHide() {
   peekEl = null;
 }
 
-// Modèle d'IA : son image d'aperçu (modelPreview, kaneos.js)
-const peekEligible = (e) => e && !e.is_dir && !e.virtual && !isCloudOnly(e) && (e.kind === 'image' || VIDEO_VIEW.has(e.ext) || !!modelPreview(e));
+// Modèle d'IA : son image d'aperçu (modelPreview, kaneos.js) ; images, vidéos (tous formats), PDF et fichiers OneDrive en cache
+const peekEligible = (e) => e && !e.is_dir && !e.virtual && (e.kind === 'image' || e.kind === 'video' || e.kind === 'pdf' || !!modelPreview(e));
 
 function peekShow(e) {
   if (peekFor !== e || !peekEligible(e)) return;
   const el = document.createElement('div');
   el.id = 'peek';
   const src = modelPreview(e) || e;
-  const isVideo = VIDEO_VIEW.has(src.ext);
+  const cloud = isCloudOnly(src);
+  const isVideo = !cloud && VIDEO_VIEW.has(src.ext);
   if (isVideo && typeof endHover === 'function') endHover(); // évite deux <video> en parallèle sur le même fichier
-  const imgSrc = !isVideo && src.size > 2 * 1024 * 1024 ? thumbUrl(src.path, 720) : assetOrThumb(src, 720);
+  const thumbSrc = thumbUrl(src, 720);
+  const canDirectImg = !cloud && IMG_VIEW.has(src.ext);
+  const primaryImgSrc = !canDirectImg
+    ? thumbSrc
+    : (src.size > 2 * 1024 * 1024 ? thumbSrc : convertFileSrc(src.path));
+  const fallbackImgSrc = canDirectImg
+    ? (src.size > 2 * 1024 * 1024 ? convertFileSrc(src.path) : thumbSrc)
+    : '';
   el.innerHTML = (isVideo
-    ? `<video src="${convertFileSrc(src.path)}" muted autoplay loop playsinline></video>`
-    : `<img src="${imgSrc}" alt="" draggable="false">`) +
+    ? `<video src="${convertFileSrc(src.path)}" poster="${thumbSrc}" muted autoplay loop playsinline></video>`
+    : `<img src="${primaryImgSrc}" alt="" draggable="false">`) +
     `<div class="peek-cap"><b>${esc(e.display || e.name)}</b><span class="peek-dim"></span><span>${esc(fmtSize(e.size))}</span></div>`;
   document.body.append(el);
   peekEl = el;
-  if (AI_EXT.has(src.ext)) peekAi(src, el); // image IA (ou aperçu d'un modèle, 1.25.2) : prompt, seed, modèle
+  if (!cloud && AI_EXT.has(src.ext)) peekAi(src, el); // image IA (ou aperçu d'un modèle, 1.25.2) : prompt, seed, modèle
   const place = () => {
     if (peekEl !== el) return;
     const w = el.offsetWidth, h = el.offsetHeight;
@@ -44,14 +52,52 @@ function peekShow(e) {
     el.style.top = Math.max(8, Math.min(peekAnchor.y - h / 2, innerHeight - h - 8)) + 'px';
     el.classList.add('on');
   };
-  const media = el.querySelector('img, video');
-  media.addEventListener(isVideo ? 'loadeddata' : 'load', () => {
-    if (peekEl !== el) return;
-    const [mw, mh] = isVideo ? [media.videoWidth, media.videoHeight] : [media.naturalWidth, media.naturalHeight];
-    if (mw && mh) el.querySelector('.peek-dim').textContent = `${mw} × ${mh}`;
-    place();
-  });
-  media.addEventListener('error', peekHide);
+  const showImg = (img, fallback) => {
+    const onLoad = () => {
+      if (peekEl !== el) return;
+      if (img.naturalWidth && img.naturalHeight) el.querySelector('.peek-dim').textContent = `${img.naturalWidth} × ${img.naturalHeight}`;
+      place();
+    };
+    img.addEventListener('load', onLoad);
+    img.addEventListener('error', () => {
+      if (peekEl !== el) return;
+      if (fallback && !img.dataset.fb) {
+        img.dataset.fb = '1';
+        img.src = fallback;
+        return;
+      }
+      peekHide();
+    });
+    if (img.complete && img.naturalWidth > 0) onLoad();
+  };
+  if (isVideo) {
+    const video = el.querySelector('video');
+    let shown = false;
+    const onVidReady = () => {
+      if (peekEl !== el) return;
+      if (video.videoWidth && video.videoHeight) el.querySelector('.peek-dim').textContent = `${video.videoWidth} × ${video.videoHeight}`;
+      if (!shown) { shown = true; place(); }
+    };
+    video.addEventListener('loadedmetadata', onVidReady);
+    video.addEventListener('loadeddata', onVidReady);
+    // Si la vidéo tarde ou utilise un codec non lu par WebView2, repli propre sur la miniature Windows
+    video.addEventListener('error', () => {
+      if (peekEl !== el) return;
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+      if (!thumbSrc) { peekHide(); return; }
+      const img = document.createElement('img');
+      img.alt = '';
+      img.draggable = false;
+      img.src = thumbSrc;
+      video.replaceWith(img);
+      showImg(img, '');
+    });
+    if (video.readyState >= 1) onVidReady();
+  } else {
+    showImg(el.querySelector('img'), fallbackImgSrc);
+  }
 }
 
 /** Paramètres de génération sous l'aperçu : prompt (4 lignes au plus), seed, modèle, étapes, CFG, taille. */

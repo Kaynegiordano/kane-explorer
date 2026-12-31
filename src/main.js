@@ -266,12 +266,18 @@ const THUMB_KINDS = set('image video pdf doc sheet slide');
 
 /** Miniature / icône servie par le moteur de Windows (voir thumb_response côté Rust). */
 const CLOUD_ONLY = 0x1000 | 0x40000 | 0x400000; // attributs OneDrive « en ligne uniquement »
-const isCloudOnly = (e) => !e.is_dir && !!(e.attrs & CLOUD_ONLY);
-const thumbUrl = (e, size, mode = 't') =>
-  `http://thumb.localhost/${encodeURIComponent(e.path)}?s=${Math.round(size * devicePixelRatio)}&m=${isCloudOnly(e) ? 'c' : mode}&v=${e.modified}`;
+const isCloudOnly = (e) => !!e && !e.is_dir && !!(e.attrs & CLOUD_ONLY);
+const thumbUrl = (e, size, mode = 't') => {
+  const path = typeof e === 'string' ? e : e?.path;
+  if (!path) return '';
+  const m = typeof e === 'string' ? mode : (isCloudOnly(e) ? 'c' : mode);
+  const v = typeof e === 'string' ? 0 : (e?.modified || 0);
+  return `http://thumb.localhost/${encodeURIComponent(path)}?s=${Math.round(size * devicePixelRatio)}&m=${m}${v ? `&v=${v}` : ''}`;
+};
 const isApp = (e) => !e.is_dir && !e.virtual && APP_ICON.has(e.ext);
 const isTextual = (e) => TEXT_VIEW.has(e.ext) || e.kind === 'code' || (!e.ext && e.size < 1e6);
 const wantsThumb = (e) => !e.is_dir && !e.virtual && ((THUMB_KINDS.has(e.kind) && !TEXT_VIEW.has(e.ext)) || THUMB_EXT.has(e.ext));
+const wantsListThumb = (e) => !e.is_dir && !e.virtual && (e.kind === 'image' || e.kind === 'video' || e.kind === 'pdf');
 
 const COLORS = {
   image: '#22a06b', video: '#8b5cf6', audio: '#e0457b', pdf: '#e5484d', doc: '#3b82f6', sheet: '#16a34a',
@@ -1037,7 +1043,11 @@ function itemHtml(e, i) {
         : fileIcon(e));
     return `<div class="${c} tile" data-i="${i}" title="${esc(e.name)}">${visual}<div class="label">${tagDot(e)}${esc(itemLabel(e))}</div>${ratingBadge(e)}</div>`;
   }
-  const icon = isApp(e) ? `<img class="ficon" src="${thumbUrl(e, 24, 'i')}" decoding="async" draggable="false" alt="">` : fileIcon(e);
+  const icon = isApp(e)
+    ? `<img class="ficon" src="${thumbUrl(e, 24, 'i')}" decoding="async" draggable="false" alt="">`
+    : wantsListThumb(e)
+      ? `<img class="ficon thumb-mini" src="${thumbUrl(e, 48)}" decoding="async" draggable="false" alt="">`
+      : fileIcon(e);
   return `<div class="${c} row" data-i="${i}">` +
     `<div class="name">${icon}${tagDot(e)}<span>${esc(itemLabel(e))}</span>${itemBadges(e)}</div>` +
     `${listCols.map((k) => cellHtml(k, e)).join('')}</div>`;
@@ -1102,7 +1112,7 @@ new ResizeObserver(() => {
   });
 }).observe(els.content);
 
-// Miniature / icône indisponible -> icône SVG classique (sans reboucler sur une autre <img>)
+// Miniature / icône indisponible -> repli direct sur le fichier image si affichable, sinon icône typée (sans reboucler)
 els.content.addEventListener('error', (ev) => {
   const img = ev.target;
   if (img.tagName !== 'IMG') return;
@@ -1110,7 +1120,13 @@ els.content.addEventListener('error', (ev) => {
   const it = img.closest('.item');
   const e = it && tab.items[+it.dataset.i];
   if (!e) return;
-  img.outerHTML = e.is_dir ? ICON_FOLDER : ICON_FILE;
+  if (!img.dataset.fb && !e.is_dir && !e.virtual && !isCloudOnly(e) && IMG_VIEW.has(e.ext)) {
+    img.dataset.fb = '1';
+    img.src = convertFileSrc(e.path);
+    return;
+  }
+  if (img.classList.contains('mficon')) { img.outerHTML = ICON_FILE; return; }
+  img.outerHTML = e.is_dir ? ICON_FOLDER : fileIcon(e);
 }, true);
 
 function driveName(d) {

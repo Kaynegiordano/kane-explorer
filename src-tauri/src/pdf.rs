@@ -56,6 +56,46 @@ fn render_pages(src: &Path) -> Result<Vec<Vec<u8>>, String> {
     Ok(pages)
 }
 
+/// Miniature de la première page d'un PDF (PNG fond blanc, plus grand côté = `max_side`), via `Windows.Data.Pdf`.
+pub fn render_first_page_thumb(src: &Path, max_side: u32) -> Result<(Vec<u8>, &'static str), String> {
+    use windows::{
+        core::HSTRING,
+        Data::Pdf::{PdfDocument, PdfPageRenderOptions},
+        Storage::{
+            Streams::{DataReader, InMemoryRandomAccessStream},
+            StorageFile,
+        },
+        UI::Color,
+    };
+    let e = |x: windows::core::Error| x.message();
+    let _com = crate::win::ComGuard::mta();
+    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(src.to_string_lossy().as_ref()))
+        .and_then(|a| a.join())
+        .map_err(|x| format!("fichier illisible ({})", e(x)))?;
+    let doc = PdfDocument::LoadFromFileAsync(&file)
+        .and_then(|a| a.join())
+        .map_err(|_| "PDF illisible".to_string())?;
+    if doc.PageCount().map_err(e)? == 0 {
+        return Err("PDF vide".into());
+    }
+    let page = doc.GetPage(0).map_err(e)?;
+    let size = page.Size().map_err(e)?;
+    let target = max_side.clamp(32, 1024) as f32;
+    let k = target / size.Width.max(size.Height).max(1.0);
+    let opts = PdfPageRenderOptions::new().map_err(e)?;
+    opts.SetDestinationWidth((size.Width * k).round().max(1.0) as u32).map_err(e)?;
+    opts.SetDestinationHeight((size.Height * k).round().max(1.0) as u32).map_err(e)?;
+    opts.SetBackgroundColor(Color { A: 255, R: 255, G: 255, B: 255 }).map_err(e)?;
+    let stream = InMemoryRandomAccessStream::new().map_err(e)?;
+    page.RenderWithOptionsToStreamAsync(&stream, &opts).and_then(|a| a.join()).map_err(e)?;
+    let len = stream.Size().map_err(e)? as u32;
+    let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0).map_err(e)?).map_err(e)?;
+    reader.LoadAsync(len).and_then(|a| a.join()).map_err(e)?;
+    let mut buf = vec![0u8; len as usize];
+    reader.ReadBytes(&mut buf).map_err(e)?;
+    Ok((buf, "image/png"))
+}
+
 /// Convertit un PDF en images PNG / JPG / WebP à côté de lui : une page = `nom.png`, plusieurs pages = un dossier `nom`
 /// contenant `nom - page 01.png`… `name_for(dossier, nom, est_un_dossier)` donne un nom libre. Renvoie ce qui a été créé
 /// (le fichier, ou le dossier).

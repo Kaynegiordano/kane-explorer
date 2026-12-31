@@ -887,7 +887,7 @@ function startHover(tile) {
     // Délai 220 ms pour éviter une rafale de décodages vidéo quand la souris balaie la grille
     hoverTimer = setTimeout(() => {
       hoverTimer = 0;
-      if (!tile.isConnected || !img.isConnected || prefs.view !== 'grid') return;
+      if (!tile.isConnected || !img.isConnected || prefs.view !== 'grid' || (typeof peekEl !== 'undefined' && peekEl)) return;
       const v = document.createElement('video');
       v.className = 'thumb';
       v.muted = true;

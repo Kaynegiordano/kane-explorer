@@ -128,7 +128,19 @@ fn attributes(_: &fs::Metadata) -> u32 {
 
 /// Contenu d'un dossier (sans tri : l'interface s'en charge).
 #[tauri::command]
-async fn list_dir(path: String) -> Result<Vec<Entry>, String> {
+async fn list_dir(app: tauri::AppHandle, path: String) -> Result<Vec<Entry>, String> {
+    // Partages réseau UNC ou lecteurs récents : garantit que l'aperçu `asset://` (images, vidéos, PDF) n'est jamais bloqué en 403
+    if path.starts_with("\\\\") || (path.len() >= 2 && path.as_bytes()[1] == b':') {
+        let scope = app.asset_protocol_scope();
+        if !scope.is_allowed(&path) {
+            let allow_root = if path.starts_with("\\\\") {
+                path.clone()
+            } else {
+                format!("{}:\\", path.as_bytes()[0] as char)
+            };
+            let _ = scope.allow_directory(&allow_root, true);
+        }
+    }
     // Hors du fil asynchrone : un disque réseau ou OneDrive lent ne bloque plus les autres commandes
     tauri::async_runtime::spawn_blocking(move || list_dir_sync(&path)).await.map_err(err)?
 }
@@ -1539,19 +1551,24 @@ fn fit_window(w: &WebviewWindow) {
 fn start_ui_threads(app: &tauri::AppHandle) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        // Autorise l'aperçu (images, vidéos, PDF) sur tous les lecteurs
+        // Autorise l'aperçu (images, vidéos, PDF) sur tous les lecteurs (en parallèle : un lecteur réseau lent ne retarde pas C:\ ou D:\)
+        let letters = drive_letters();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-        {
+        for root in letters {
             let handle = app.clone();
+            let tx = done_tx.clone();
             std::thread::spawn(move || {
-                let scope = handle.asset_protocol_scope();
-                for root in drive_letters() {
-                    let _ = scope.allow_directory(&root, true);
-                }
-                let _ = done_tx.send(());
+                let _ = handle.asset_protocol_scope().allow_directory(&root, true);
+                let _ = tx.send(());
             });
         }
-        let _ = done_rx.recv_timeout(std::time::Duration::from_millis(200));
+        drop(done_tx);
+        let deadline = Instant::now() + std::time::Duration::from_millis(250);
+        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+            if done_rx.recv_timeout(rem).is_err() {
+                break;
+            }
+        }
         #[cfg(windows)]
         {
             // Réseau : prévient les fenêtres quand une carte est branchée, débranchée, activée...
@@ -3705,8 +3722,8 @@ mod thumb_cache {
         }
     }
 
-    /// Pool dédié de 4 à 8 fils STA : ne sature jamais le pool `spawn_blocking` utilisé par `list_dir` / `paste`,
-    /// et sert d'abord les requêtes les plus récentes (LIFO) lors d'un défilement rapide.
+    /// Pool dédié de 4 à 8 fils MTA : ne sature jamais le pool `spawn_blocking` utilisé par `list_dir` / `paste`,
+    /// évite tout blocage COM STA sans pompe de messages, et sert d'abord les requêtes les plus récentes (LIFO).
     struct Pool {
         queue: Mutex<VecDeque<(String, tauri::UriSchemeResponder)>>,
         cv: Condvar,
@@ -3719,7 +3736,7 @@ mod thumb_cache {
             let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(4, 8);
             for _ in 0..workers {
                 std::thread::spawn(|| {
-                    let _com = crate::win::ComGuard::sta();
+                    let _com = crate::win::ComGuard::mta();
                     let pool = pool();
                     loop {
                         let job = {
@@ -3795,11 +3812,65 @@ fn thumb_fast_ram_hit(uri: &str) -> Option<tauri::http::Response<Vec<u8>>> {
         .ok()
 }
 
+/// Repli direct lorsque Windows Shell (`IShellItemImageFactory`) ne fournit pas de miniature
+/// (PDF sans handler shell, SVG, WebP/AVIF/HEIC, ou option Windows « Toujours afficher des icônes »).
+/// Jamais appelé pour les fichiers OneDrive « en ligne uniquement » (`cache_only`).
+#[cfg(windows)]
+fn fallback_thumbnail(path: &str, size: i32) -> Option<(Vec<u8>, &'static str)> {
+    let p = Path::new(path);
+    let ext = p.extension()?.to_string_lossy().to_ascii_lowercase();
+    if ext == "pdf" {
+        return pdf::render_first_page_thumb(p, size.clamp(32, 1024) as u32).ok();
+    }
+    if ext == "svg" {
+        let len = fs::metadata(p).ok()?.len();
+        if len > 0 && len <= 2 * 1024 * 1024 {
+            return fs::read(p).ok().map(|b| (b, "image/svg+xml"));
+        }
+        return None;
+    }
+    if matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "ico" | "heic" | "heif" | "hif" | "avif"
+    ) {
+        let len = fs::metadata(p).ok()?.len();
+        if len == 0 || len > 80 * 1024 * 1024 {
+            return None;
+        }
+        let img = heif::open_any(p).ok()?;
+        let s = size.clamp(32, 1024) as u32;
+        let thumb = img.thumbnail(s, s);
+        let rgba = thumb.to_rgba8();
+        let has_alpha = rgba.pixels().any(|px| px[3] < 255);
+        if has_alpha {
+            use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+            use image::{ExtendedColorType, ImageEncoder};
+            let mut out = Vec::new();
+            PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::NoFilter)
+                .write_image(rgba.as_raw(), rgba.width(), rgba.height(), ExtendedColorType::Rgba8)
+                .ok()?;
+            return Some((out, "image/png"));
+        }
+        use image::codecs::jpeg::JpegEncoder;
+        use image::{ExtendedColorType, ImageEncoder};
+        let rgb = thumb.to_rgb8();
+        let mut out = Vec::new();
+        JpegEncoder::new_with_quality(&mut out, 85)
+            .write_image(rgb.as_raw(), rgb.width(), rgb.height(), ExtendedColorType::Rgb8)
+            .ok()?;
+        return Some((out, "image/jpeg"));
+    }
+    None
+}
+
 /// Sert les miniatures Windows : http://thumb.localhost/<chemin encodé>?s=taille&m=t|i|c&v=modified
 #[cfg(windows)]
 fn thumb_response(uri: &str) -> tauri::http::Response<Vec<u8>> {
     let (path, size, thumb_only, cache_only, ver) = parse_thumb_uri(uri);
     let builder = tauri::http::Response::builder().header("Access-Control-Allow-Origin", "*");
+    if path.is_empty() || path == "undefined" {
+        return builder.status(404).body(Vec::new()).unwrap();
+    }
     let mode_bits = (thumb_only as u8) | ((cache_only as u8) << 1);
     let mt = ver.or_else(|| fs::metadata(&path).ok().map(|m| millis(m.modified())));
     let key = mt.map(|m| (path.to_lowercase(), size, mode_bits, m));
@@ -3812,8 +3883,11 @@ fn thumb_response(uri: &str) -> tauri::http::Response<Vec<u8>> {
                 .unwrap();
         }
     }
-    match win::thumbnail_encoded(&path, size, thumb_only, cache_only) {
-        Ok((bytes, mime)) => {
+    let res = win::thumbnail_encoded(&path, size, thumb_only, cache_only)
+        .ok()
+        .or_else(|| if !cache_only && thumb_only { fallback_thumbnail(&path, size) } else { None });
+    match res {
+        Some((bytes, mime)) => {
             if let Some(k) = key {
                 thumb_cache::put(k, bytes.clone(), mime);
             }
@@ -3822,7 +3896,7 @@ fn thumb_response(uri: &str) -> tauri::http::Response<Vec<u8>> {
                 .header("Cache-Control", "max-age=86400")
                 .body(bytes)
         }
-        Err(_) => builder.status(404).body(Vec::new()),
+        None => builder.status(404).body(Vec::new()),
     }
     .unwrap()
 }
@@ -4278,6 +4352,31 @@ mod paste_tests {
         let resp = thumb_fast_ram_hit("http://thumb.localhost/C%3A%5Cinexistant%5Cimg.jpg?s=128&m=t&v=123456789")
             .expect("réponse immédiate en RAM");
         assert_eq!(resp.body(), &vec![1, 2, 3, 4]);
+
+        // Repli direct (image PNG, SVG et PDF) + rejet propre d'un chemin "undefined"
+        let bad = thumb_response("http://thumb.localhost/undefined?s=720&m=t&v=undefined");
+        assert_eq!(bad.status(), 404);
+
+        let png_path = base.join("mini.png");
+        let mut img = image::RgbaImage::new(64, 48);
+        for px in img.pixels_mut() {
+            *px = image::Rgba([40, 120, 220, 255]);
+        }
+        img.save(&png_path).unwrap();
+        let (jpg_bytes, jpg_mime) = fallback_thumbnail(&png_path.to_string_lossy(), 32).expect("repli image");
+        assert_eq!(jpg_mime, "image/jpeg");
+        assert!(!jpg_bytes.is_empty());
+
+        let svg_path = base.join("icone.svg");
+        fs::write(&svg_path, b"<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32'></svg>").unwrap();
+        let (svg_bytes, svg_mime) = fallback_thumbnail(&svg_path.to_string_lossy(), 64).expect("repli svg");
+        assert_eq!(svg_mime, "image/svg+xml");
+        assert!(!svg_bytes.is_empty());
+
+        let pdf_path = pdf::images_to_pdf(&[png_path.clone()], |d, n| d.join(n)).expect("création PDF de test");
+        let (pdf_bytes, pdf_mime) = fallback_thumbnail(&pdf_path.to_string_lossy(), 128).expect("repli miniature PDF");
+        assert_eq!(pdf_mime, "image/png");
+        assert!(pdf_bytes.len() > 100);
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -1158,6 +1158,7 @@ body.no-anim .arch-card.wait .cc-bar i { animation: none; width: 100%; opacity: 
 /* Modes d'affichage supplémentaires */
 body.ep-view-compact .row { padding-top: 2px; padding-bottom: 2px; min-height: 24px; font-size: 12.5px; }
 body.ep-view-content .row { padding-top: 8px; padding-bottom: 8px; min-height: 46px; }
+body.ep-view-content .row img.ficon.thumb-mini { width: 32px; height: 32px; border-radius: 6px; }
 body.ep-view-tiles .grid { grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)) !important; }
 body.ep-view-tiles .tile {
   flex-direction: row !important;

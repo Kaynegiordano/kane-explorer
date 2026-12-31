@@ -362,6 +362,7 @@ main {
 
 .tile .thumb.icon { object-fit: contain; background: none; box-shadow: none; border-radius: 0; width: calc(var(--tile-icon, 64px) * .875); height: calc(var(--tile-icon, 64px) * .875); margin: 4px; }
 .row img.ficon { width: 22px; height: 22px; object-fit: contain; }
+.row img.ficon.thumb-mini { object-fit: cover; border-radius: 5px; background: var(--well); box-shadow: 0 0 0 1px var(--border); }
 
 /* Cibles de glisser-déposer */
 .drop-target { background: var(--accent-soft) !important; box-shadow: inset 0 0 0 2px var(--accent) !important; }
